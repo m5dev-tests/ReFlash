@@ -32,6 +32,11 @@ add_library(reflash_core STATIC
   src/render/surface.cpp
   src/render/rasterizer.cpp
   src/render/sw/backend_sw.cpp
+  src/core/gc.cpp
+  src/core/name.cpp
+  src/swf/abc.cpp
+  src/avm/avm2/verify.cpp
+  src/avm/avm2/interp.cpp
 )
 
 target_include_directories(reflash_core PUBLIC
@@ -63,3 +68,7 @@ add_test(NAME swf_reader COMMAND test_swf_reader)
 add_executable(test_render_sw tests/test_render_sw.cpp)
 target_link_libraries(test_render_sw PRIVATE reflash_core reflash_warnings)
 add_test(NAME render_sw COMMAND test_render_sw)
+
+add_executable(test_avm2_hello tests/test_avm2_hello.cpp)
+target_link_libraries(test_avm2_hello PRIVATE reflash_core reflash_warnings)
+add_test(NAME avm2_hello COMMAND test_avm2_hello)
