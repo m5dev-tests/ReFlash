@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "avm/avm2/interp.h"
+#include "avm/native/bitmap_natives.h"
 #include "avm/native/display_natives.h"
 #include "render/backend.h"
 #include "render/displaylist.h"
@@ -92,6 +93,7 @@ int renderFrames(const swf::Reader& reader, const Options& options) {
   std::optional<swf::AbcFile> abc;
   std::unique_ptr<reflash::avm2::Vm> vm;
   std::unique_ptr<reflash::avm2::DisplayBridge> bridge;
+  std::unique_ptr<reflash::avm2::BitmapBridge> bitmaps;
   if (!movie->abc_blocks.empty()) {
     const auto& block = movie->abc_blocks.front();
     abc = swf::parseAbcFromTag(block.code, block.payload, &diagnostic);
@@ -105,6 +107,8 @@ int renderFrames(const swf::Reader& reader, const Options& options) {
       bridge = std::make_unique<reflash::avm2::DisplayBridge>(*vm, stage);
       bridge->setSymbolClasses(movie->symbol_classes);
       bridge->install();
+      bitmaps = std::make_unique<reflash::avm2::BitmapBridge>(*vm, *bridge, stage);
+      bitmaps->install();
       bridge->bindDocumentClass();
       for (std::size_t i = 0; i < abc->scripts.size(); ++i) {
         const auto result = vm->runScript(static_cast<std::uint32_t>(i));

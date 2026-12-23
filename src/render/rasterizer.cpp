@@ -324,7 +324,82 @@ float applySpread(float t, swf::GradientSpread spread) {
 /// focal point therefore lands in its documented -1..1 range.
 constexpr float kGradientHalfExtent = 16384.0f;
 
-Rgba8 evaluateFill(const swf::FillStyle& style, Vec2 point) {
+/// Samples a bitmap fill at a shape-space point (twips).
+///
+/// The fill matrix maps bitmap texel space (1 unit = 1 texel) to shape space,
+/// so sampling inverts it. `repeat` tiles, `clamp` makes everything outside the
+/// bitmap transparent.
+Rgba8 sampleBitmapFill(const swf::FillStyle& style, Vec2 point, const Surface& bitmap) {
+  const Mat2D matrix = toMat2D(style.bitmap_matrix);
+  const auto inverse = matrix.inverse();
+  if (!inverse) {
+    return kTransparent;
+  }
+  const Vec2 texel = inverse->apply(point);
+  const auto width = static_cast<float>(bitmap.width());
+  const auto height = static_cast<float>(bitmap.height());
+
+  const bool repeat = style.type == swf::FillType::BitmapRepeat ||
+                      style.type == swf::FillType::BitmapRepeatNonSmoothed;
+  if (!repeat) {
+    if (texel.x < 0.0f || texel.y < 0.0f || texel.x >= width || texel.y >= height) {
+      return kTransparent;
+    }
+  }
+
+  const bool smoothed = style.type == swf::FillType::BitmapRepeat ||
+                        style.type == swf::FillType::BitmapClamp;
+  if (!smoothed) {
+    auto x = static_cast<int>(std::floor(texel.x));
+    auto y = static_cast<int>(std::floor(texel.y));
+    if (repeat) {
+      x = ((x % bitmap.width()) + bitmap.width()) % bitmap.width();
+      y = ((y % bitmap.height()) + bitmap.height()) % bitmap.height();
+    } else {
+      x = std::clamp(x, 0, bitmap.width() - 1);
+      y = std::clamp(y, 0, bitmap.height() - 1);
+    }
+    return bitmap.getPixel(x, y);
+  }
+
+  // Bilinear filtering on premultiplied texels keeps edge colours correct.
+  const float u = texel.x - 0.5f;
+  const float v = texel.y - 0.5f;
+  const int x0 = static_cast<int>(std::floor(u));
+  const int y0 = static_cast<int>(std::floor(v));
+  const float fx = u - static_cast<float>(x0);
+  const float fy = v - static_cast<float>(y0);
+  const auto wrap = [](int value, int size) {
+    const int wrapped = value % size;
+    return wrapped < 0 ? wrapped + size : wrapped;
+  };
+  const auto fetch = [&](int x, int y) {
+    if (repeat) {
+      return bitmap.getPremultiplied(wrap(x, bitmap.width()), wrap(y, bitmap.height()));
+    }
+    return bitmap.getPremultiplied(std::clamp(x, 0, bitmap.width() - 1),
+                                   std::clamp(y, 0, bitmap.height() - 1));
+  };
+
+  std::uint32_t accumulated[4] = {0, 0, 0, 0};
+  const std::uint32_t corners[4] = {fetch(x0, y0), fetch(x0 + 1, y0), fetch(x0, y0 + 1),
+                                    fetch(x0 + 1, y0 + 1)};
+  const float weights[4] = {(1.0f - fx) * (1.0f - fy), fx * (1.0f - fy), (1.0f - fx) * fy,
+                            fx * fy};
+  for (int corner = 0; corner < 4; ++corner) {
+    const auto pixel = corners[corner];
+    for (int channel = 0; channel < 4; ++channel) {
+      const auto value = static_cast<float>((pixel >> (channel * 8)) & 0xFFu);
+      accumulated[channel] += static_cast<std::uint32_t>(value * weights[corner] + 0.5f);
+    }
+  }
+  const auto blended = (std::min(accumulated[3], 255u) << 24) |
+                       (std::min(accumulated[2], 255u) << 16) |
+                       (std::min(accumulated[1], 255u) << 8) | std::min(accumulated[0], 255u);
+  return Surface::unpremultiply(blended);
+}
+
+Rgba8 evaluateFill(const swf::FillStyle& style, Vec2 point, const RasterOptions& options) {
   switch (style.type) {
     case swf::FillType::Solid:
       return toRgba8(style.color);
@@ -364,10 +439,17 @@ Rgba8 evaluateFill(const swf::FillStyle& style, Vec2 point) {
     case swf::FillType::BitmapRepeat:
     case swf::FillType::BitmapClamp:
     case swf::FillType::BitmapRepeatNonSmoothed:
-    case swf::FillType::BitmapClampNonSmoothed:
-      // Bitmap fills need DefineBits/Lossless decoding, which this milestone
-      // does not implement yet; magenta makes the gap obvious in output.
-      return Rgba8{255, 0, 255, 255};
+    case swf::FillType::BitmapClampNonSmoothed: {
+      const Surface* bitmap = nullptr;
+      if (options.bitmap_lookup) {
+        bitmap = options.bitmap_lookup(style.bitmap_id);
+      }
+      if (bitmap == nullptr || bitmap->empty()) {
+        // Missing art stays loud: magenta marks the gap in rendered output.
+        return Rgba8{255, 0, 255, 255};
+      }
+      return sampleBitmapFill(style, point, *bitmap);
+    }
   }
   return kTransparent;
 }
@@ -466,7 +548,7 @@ class Rasterizer {
       }
       const Vec2 shape_point = inverse->apply(
           Vec2{static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f});
-      Rgba8 color = evaluateFill(style, shape_point);
+      Rgba8 color = evaluateFill(style, shape_point, options_);
       if (coverage < 1.0f) {
         color.a = static_cast<std::uint8_t>(
             std::clamp(static_cast<float>(color.a) * coverage + 0.5f, 0.0f, 255.0f));
@@ -621,7 +703,8 @@ class Rasterizer {
       }
       const Vec2 shape_point = inverse->apply(
           Vec2{static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f});
-      Rgba8 color = style.fill ? evaluateFill(*style.fill, shape_point) : toRgba8(style.color);
+      Rgba8 color =
+          style.fill ? evaluateFill(*style.fill, shape_point, options_) : toRgba8(style.color);
       if (coverage < 1.0f) {
         color.a = static_cast<std::uint8_t>(
             std::clamp(static_cast<float>(color.a) * coverage + 0.5f, 0.0f, 255.0f));

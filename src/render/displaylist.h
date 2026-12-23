@@ -14,6 +14,7 @@
 #include "render/backend.h"
 #include "render/rasterizer.h"
 #include "render/surface.h"
+#include "swf/bitmap_tags.h"
 #include "swf/display_tags.h"
 #include "swf/reader.h"
 #include "swf/shape.h"
@@ -31,18 +32,25 @@ class CharacterDictionary {
  public:
   void addShape(const swf::Shape& shape);
   void addSprite(swf::SpriteDefinition sprite);
+  void addBitmap(swf::DecodedBitmap bitmap);
 
   const swf::Shape* findShape(CharacterId id) const;
   const swf::SpriteDefinition* findSprite(CharacterId id) const;
+  const Surface* findBitmap(CharacterId id) const;
+  const swf::DecodedBitmap* findBitmapInfo(CharacterId id) const;
 
   std::size_t shapeCount() const noexcept { return shapes_.size(); }
   std::size_t spriteCount() const noexcept { return sprites_.size(); }
-  std::size_t size() const noexcept { return shapes_.size() + sprites_.size(); }
-  bool empty() const noexcept { return shapes_.empty() && sprites_.empty(); }
+  std::size_t bitmapCount() const noexcept { return bitmaps_.size(); }
+  std::size_t size() const noexcept {
+    return shapes_.size() + sprites_.size() + bitmaps_.size();
+  }
+  bool empty() const noexcept { return shapes_.empty() && sprites_.empty() && bitmaps_.empty(); }
 
  private:
   std::unordered_map<CharacterId, swf::Shape> shapes_;
   std::unordered_map<CharacterId, swf::SpriteDefinition> sprites_;
+  std::unordered_map<CharacterId, swf::DecodedBitmap> bitmaps_;
 };
 
 /// Converts a SWF MATRIX into stage space (translate in twips becomes pixels).
@@ -102,6 +110,7 @@ class DisplayObject {
   virtual bool isContainer() const noexcept { return false; }
   virtual bool isMovieClip() const noexcept { return false; }
   virtual bool isShape() const noexcept { return false; }
+  virtual bool isBitmap() const noexcept { return false; }
 
   /// Advances this object's own timeline by one frame (containers only).
   virtual void advanceFrame() {}
@@ -176,13 +185,44 @@ class ShapeObject final : public DisplayObject {
   const swf::Shape* shape() const noexcept { return shape_; }
 
   /// Rasterizes lazily at `scale` (stage pixels per SWF pixel) and caches the
-  /// result until the requested scale changes. nullptr if rasterization fails.
-  const RasterResult* raster(float scale) const;
+  /// result until the requested scale changes. `bitmaps` resolves bitmap fills.
+  /// nullptr if rasterization fails.
+  const RasterResult* raster(float scale, const CharacterDictionary* bitmaps) const;
 
  private:
   const swf::Shape* shape_{nullptr};
   mutable std::optional<RasterResult> raster_;
   mutable float raster_scale_{0.0f};
+};
+
+/// A placed bitmap (DefineBits*) or a script-created `Bitmap`: draws pixels.
+class BitmapObject final : public DisplayObject {
+ public:
+  /// `cache_key` identifies the texture; 0 means "use the character id", which
+  /// suits timeline bitmaps. Script-created bitmaps pass a synthetic id since
+  /// several of them share character id 0.
+  BitmapObject(CharacterId character_id, const Surface* bitmap, std::uint16_t cache_key = 0);
+
+  bool isBitmap() const noexcept override { return true; }
+  const Surface* bitmap() const noexcept { return bitmap_; }
+  std::uint16_t cacheKey() const noexcept {
+    return cache_key_ != 0 ? cache_key_ : character_id_;
+  }
+
+  /// Points the object at new pixels. `version` is dereferenced on every render
+  /// so script-side edits invalidate the cached texture.
+  void setBitmap(const Surface* bitmap, const std::uint32_t* version = nullptr) {
+    bitmap_ = bitmap;
+    version_ = version;
+  }
+  std::uint32_t contentVersion() const noexcept {
+    return version_ != nullptr ? *version_ : 0;
+  }
+
+ private:
+  const Surface* bitmap_{nullptr};
+  const std::uint32_t* version_{nullptr};
+  std::uint16_t cache_key_{0};
 };
 
 /// Called for every display object the timeline creates, right after its own
@@ -274,6 +314,8 @@ struct MovieDefinition {
   std::vector<AbcBlock> abc_blocks;
   swf::Rect frame_size{};
   float frame_rate{0.0f};
+  /// Diagnostics for characters that could not be parsed (skipped, not fatal).
+  std::vector<swf::Diagnostic> skipped_characters;
 
   std::optional<std::uint16_t> frameForLabel(std::string_view label) const;
 };
@@ -288,6 +330,39 @@ std::optional<MovieDefinition> buildMovieDefinition(std::span<const std::uint8_t
 /// Same, taking the header from an opened SWF reader.
 std::optional<MovieDefinition> buildMovieDefinition(const swf::Reader& reader,
                                                     swf::Diagnostic* diagnostic = nullptr);
+
+/// Uploads each character's pixels once and owns the resulting texture handles.
+class TextureCache {
+ public:
+  /// Texture for `id` at `version`, uploading `surface` on first use or when
+  /// the version changes (kNoTexture on failure).
+  TextureHandle texture(CharacterId id, const Surface& surface, Backend& backend,
+                        std::uint32_t version = 0);
+
+  /// Releases every handle created so far; the cache is empty afterwards.
+  void release(Backend& backend);
+
+  /// Drops the lookup table (the handles stay owned for release()).
+  void clear() noexcept { handles_.clear(); }
+
+  std::size_t size() const noexcept { return handles_.size(); }
+
+ private:
+  struct Entry {
+    TextureHandle handle{kNoTexture};
+    std::uint32_t version{0};
+  };
+
+  std::unordered_map<CharacterId, Entry> handles_;
+  std::vector<TextureHandle> all_;
+};
+
+/// Appends the draw items for `object` and its descendants, treating `object`
+/// as a child of `parent_transform`. `scale` is stage pixels per SWF pixel.
+void collectDrawItems(const DisplayObject& object, const CharacterDictionary& characters,
+                      const Mat2D& parent_transform, const ColorTransform& parent_color,
+                      float scale, TextureCache& textures, Backend& backend,
+                      std::vector<DrawItem>& out);
 
 /// The stage: owns the root movie clip, the framebuffer and the texture cache.
 ///
@@ -327,17 +402,12 @@ class Stage {
   void releaseTextures(Backend& backend);
 
  private:
-  void collect(const DisplayObjectContainer& container, const Mat2D& parent_transform,
-               const ColorTransform& parent_color, std::vector<DrawItem>& out,
-               Backend& backend);
-
   const MovieDefinition* movie_{nullptr};
   MovieClipObject root_;
   Surface surface_;
   Rgba8 background_{255, 255, 255, 255};
   float scale_{1.0f};
-  std::unordered_map<CharacterId, TextureHandle> textures_;
-  std::vector<TextureHandle> all_textures_;
+  TextureCache textures_;
   PlaceHook place_hook_;
 };
 

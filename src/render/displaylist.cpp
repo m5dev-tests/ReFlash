@@ -154,6 +154,21 @@ const swf::SpriteDefinition* CharacterDictionary::findSprite(CharacterId id) con
   return found != sprites_.end() ? &found->second : nullptr;
 }
 
+void CharacterDictionary::addBitmap(swf::DecodedBitmap bitmap) {
+  const auto id = bitmap.character_id;
+  bitmaps_[id] = std::move(bitmap);
+}
+
+const Surface* CharacterDictionary::findBitmap(CharacterId id) const {
+  const auto found = bitmaps_.find(id);
+  return found != bitmaps_.end() ? &found->second.surface : nullptr;
+}
+
+const swf::DecodedBitmap* CharacterDictionary::findBitmapInfo(CharacterId id) const {
+  const auto found = bitmaps_.find(id);
+  return found != bitmaps_.end() ? &found->second : nullptr;
+}
+
 // --- DisplayObject ---------------------------------------------------------
 
 DisplayObject::DisplayObject(CharacterId character_id) : character_id_(character_id) {}
@@ -250,7 +265,7 @@ void DisplayObjectContainer::advanceChildren() {
 ShapeObject::ShapeObject(CharacterId character_id, const swf::Shape* shape)
     : DisplayObject(character_id), shape_(shape) {}
 
-const RasterResult* ShapeObject::raster(float scale) const {
+const RasterResult* ShapeObject::raster(float scale, const CharacterDictionary* bitmaps) const {
   if (shape_ == nullptr) {
     return nullptr;
   }
@@ -260,6 +275,9 @@ const RasterResult* ShapeObject::raster(float scale) const {
   RasterOptions options;
   options.scale = scale;
   options.background = kTransparent;
+  if (bitmaps != nullptr) {
+    options.bitmap_lookup = [bitmaps](std::uint16_t id) { return bitmaps->findBitmap(id); };
+  }
   auto result = rasterizeShape(*shape_, options);
   if (!result) {
     raster_.reset();
@@ -270,6 +288,12 @@ const RasterResult* ShapeObject::raster(float scale) const {
   raster_scale_ = scale;
   return &*raster_;
 }
+
+// --- BitmapObject ----------------------------------------------------------
+
+BitmapObject::BitmapObject(CharacterId character_id, const Surface* bitmap,
+                           std::uint16_t cache_key)
+    : DisplayObject(character_id), bitmap_(bitmap), cache_key_(cache_key) {}
 
 // --- MovieClipObject -------------------------------------------------------
 
@@ -413,8 +437,10 @@ std::unique_ptr<DisplayObject> MovieClipObject::createObject(
     static_cast<MovieClipObject&>(*created).enterFrame(1);
   } else if (const auto* shape = dictionary_->findShape(character_id)) {
     created = std::make_unique<ShapeObject>(character_id, shape);
+  } else if (const auto* bitmap = dictionary_->findBitmap(character_id)) {
+    created = std::make_unique<BitmapObject>(character_id, bitmap);
   } else {
-    // Bitmaps, text, buttons and sounds are not modelled yet.
+    // Text, buttons, video and sounds are not modelled yet.
     return nullptr;
   }
 
@@ -478,6 +504,15 @@ std::optional<MovieDefinition> buildMovieDefinition(std::span<const std::uint8_t
   std::vector<swf::TimelineFrame> frames;
   swf::TimelineFrame current;
 
+  // Bitmap payloads are decoded after the walk so a JPEGTables tag is honoured
+  // even when it appears after the DefineBits that use it.
+  struct PendingBitmap {
+    swf::TagCode code{swf::TagCode::DefineBits};
+    std::vector<std::uint8_t> payload;
+  };
+  std::vector<PendingBitmap> pending_bitmaps;
+  std::vector<std::uint8_t> jpeg_tables;
+
   swf::TagWalker walker{tag_stream};
   while (const auto tag = walker.next()) {
     const auto payload = walker.payload(*tag);
@@ -494,17 +529,43 @@ std::optional<MovieDefinition> buildMovieDefinition(std::span<const std::uint8_t
       case swf::TagCode::DefineShape2:
       case swf::TagCode::DefineShape3:
       case swf::TagCode::DefineShape4: {
-        const auto shape = swf::parseShape(payload, tag->code, diagnostic);
+        // One unreadable character must not sink the whole movie: record it and
+        // keep walking, the way Flash tolerates unsupported content.
+        swf::Diagnostic shape_diagnostic;
+        auto shape = swf::parseShape(payload, tag->code, &shape_diagnostic);
         if (!shape) {
-          return std::nullopt;
+          movie.skipped_characters.push_back(std::move(shape_diagnostic));
+          break;
         }
         movie.characters.addShape(*shape);
         break;
       }
+      case swf::TagCode::JPEGTables: {
+        auto tables = swf::parseJpegTables(payload);
+        if (tables) {
+          jpeg_tables = std::move(*tables);
+        } else {
+          movie.skipped_characters.push_back(
+              swf::Diagnostic{"JPEGTables could not be read", 0});
+        }
+        break;
+      }
+      case swf::TagCode::DefineBits:
+      case swf::TagCode::DefineBitsJPEG2:
+      case swf::TagCode::DefineBitsJPEG3:
+      case swf::TagCode::DefineBitsJPEG4:
+      case swf::TagCode::DefineBitsLossless:
+      case swf::TagCode::DefineBitsLossless2:
+        pending_bitmaps.push_back(PendingBitmap{tag->code,
+                                                std::vector<std::uint8_t>(payload.begin(),
+                                                                          payload.end())});
+        break;
       case swf::TagCode::DefineSprite: {
-        auto sprite = swf::parseDefineSprite(payload, diagnostic);
+        swf::Diagnostic sprite_diagnostic;
+        auto sprite = swf::parseDefineSprite(payload, &sprite_diagnostic);
         if (!sprite) {
-          return std::nullopt;
+          movie.skipped_characters.push_back(std::move(sprite_diagnostic));
+          break;
         }
         movie.characters.addSprite(std::move(*sprite));
         break;
@@ -603,6 +664,17 @@ std::optional<MovieDefinition> buildMovieDefinition(std::span<const std::uint8_t
   if (movie.frame_count == 0) {
     movie.frame_count = 1;
   }
+
+  for (const auto& pending : pending_bitmaps) {
+    swf::Diagnostic bitmap_diagnostic;
+    auto bitmap = swf::parseBitmapTag(pending.code, pending.payload, jpeg_tables,
+                                      &bitmap_diagnostic);
+    if (!bitmap) {
+      movie.skipped_characters.push_back(std::move(bitmap_diagnostic));
+      continue;
+    }
+    movie.characters.addBitmap(std::move(*bitmap));
+  }
   return movie;
 }
 
@@ -637,82 +709,130 @@ void Stage::setScale(float scale) {
   textures_.clear();
 }
 
-void Stage::releaseTextures(Backend& backend) {
-  for (const TextureHandle handle : all_textures_) {
+
+TextureHandle TextureCache::texture(CharacterId id, const Surface& surface, Backend& backend,
+                                   std::uint32_t version) {
+  Entry& entry = handles_[id];
+  if (entry.handle != kNoTexture && entry.version == version) {
+    return entry.handle;
+  }
+  if (entry.handle != kNoTexture) {
+    // Mutable pixels changed underneath us: drop the stale upload.
+    backend.releaseTexture(entry.handle);
+    entry.handle = kNoTexture;
+  }
+  entry.handle = backend.createTexture(surface);
+  entry.version = version;
+  if (entry.handle != kNoTexture) {
+    all_.push_back(entry.handle);
+  }
+  return entry.handle;
+}
+
+void TextureCache::release(Backend& backend) {
+  for (const TextureHandle handle : all_) {
     if (handle != kNoTexture) {
       backend.releaseTexture(handle);
     }
   }
-  all_textures_.clear();
-  textures_.clear();
+  all_.clear();
+  handles_.clear();
+}
+
+void collectDrawItems(const DisplayObject& object, const CharacterDictionary& characters,
+                      const Mat2D& parent_transform, const ColorTransform& parent_color,
+                      float scale, TextureCache& textures, Backend& backend,
+                      std::vector<DrawItem>& out) {
+  if (!object.visible()) {
+    return;
+  }
+  const Mat2D zoom = Mat2D::scaling(scale, scale);
+  const Mat2D world = parent_transform * object.transform();
+  const ColorTransform color = concatColorTransforms(parent_color, object.colorTransform());
+  if (color.mul_a <= 0.0f) {
+    return;
+  }
+
+  if (object.isShape()) {
+    const auto& shape_object = static_cast<const ShapeObject&>(object);
+    const RasterResult* raster = shape_object.raster(scale, &characters);
+    if (raster == nullptr || raster->surface.empty()) {
+      return;
+    }
+    // Shapes are immutable, so one texture per character is enough and it
+    // cannot outlive the object that requested it.
+    const TextureHandle handle =
+        textures.texture(shape_object.characterId(), raster->surface, backend);
+    if (handle == kNoTexture) {
+      return;
+    }
+    // The texture covers the shape's twip bounds, so map the unit square to
+    // those bounds (in pixels) before the object's own transform.
+    const auto& bounds = raster->bounds;
+    const Mat2D placement =
+        Mat2D::translation(static_cast<float>(bounds.xmin) * kTwipsToPixels,
+                           static_cast<float>(bounds.ymin) * kTwipsToPixels) *
+        Mat2D::scaling(static_cast<float>(bounds.width()) * kTwipsToPixels,
+                       static_cast<float>(bounds.height()) * kTwipsToPixels);
+
+    DrawItem item;
+    item.texture = handle;
+    item.transform = zoom * world * placement;
+    item.color = color;
+    item.blend = object.blendMode();
+    out.push_back(item);
+    return;
+  }
+
+  if (object.isBitmap()) {
+    const auto& bitmap_object = static_cast<const BitmapObject&>(object);
+    const Surface* bitmap = bitmap_object.bitmap();
+    if (bitmap == nullptr || bitmap->empty()) {
+      return;
+    }
+    const TextureHandle handle = textures.texture(bitmap_object.cacheKey(), *bitmap, backend,
+                                                  bitmap_object.contentVersion());
+    if (handle == kNoTexture) {
+      return;
+    }
+    // A bitmap occupies its natural size in pixels; the object transform is
+    // applied on top of that.
+    DrawItem item;
+    item.texture = handle;
+    item.transform =
+        zoom * world *
+        Mat2D::scaling(static_cast<float>(bitmap->width()), static_cast<float>(bitmap->height()));
+    item.color = color;
+    item.blend = object.blendMode();
+    out.push_back(item);
+    return;
+  }
+
+  if (object.isContainer()) {
+    const auto& container = static_cast<const DisplayObjectContainer&>(object);
+    for (const auto& child : container.children()) {
+      collectDrawItems(*child, characters, world, color, scale, textures, backend, out);
+    }
+  }
 }
 
 void Stage::render(Backend& backend) {
   surface_.clear(background_);
   backend.beginFrame(surface_);
-
   std::vector<DrawItem> items;
-  items.reserve(16);
-  collect(root_, Mat2D::identity(), ColorTransform{}, items, backend);
+  const Mat2D zoom = Mat2D::scaling(scale_, scale_);
+  for (const auto& child : root_.children()) {
+    collectDrawItems(*child, movie_->characters, zoom, ColorTransform{}, scale_, textures_, backend,
+                     items);
+  }
   if (!items.empty()) {
     backend.drawBatch(items);
   }
-
   backend.endFrame();
 }
 
-void Stage::collect(const DisplayObjectContainer& container, const Mat2D& parent_transform,
-                    const ColorTransform& parent_color, std::vector<DrawItem>& out,
-                    Backend& backend) {
-  const Mat2D zoom = Mat2D::scaling(scale_, scale_);
-  for (const auto& child_ptr : container.children()) {
-    const DisplayObject& child = *child_ptr;
-    if (!child.visible()) {
-      continue;
-    }
-    const Mat2D world = parent_transform * child.transform();
-    const ColorTransform color = concatColorTransforms(parent_color, child.colorTransform());
-    if (color.mul_a <= 0.0f) {
-      continue;
-    }
-
-    if (child.isShape()) {
-      const auto& shape_object = static_cast<const ShapeObject&>(child);
-      const RasterResult* raster = shape_object.raster(scale_);
-      if (raster == nullptr || raster->surface.empty()) {
-        continue;
-      }
-      // Shapes are immutable, so one texture per character is enough and it
-      // cannot outlive the object that requested it.
-      auto& handle = textures_[shape_object.characterId()];
-      if (handle == kNoTexture) {
-        handle = backend.createTexture(raster->surface);
-        if (handle != kNoTexture) {
-          all_textures_.push_back(handle);
-        }
-      }
-      if (handle == kNoTexture) {
-        continue;
-      }
-      // The texture covers the shape's twip bounds, so map the unit square to
-      // those bounds (in pixels) before the object's own transform.
-      const auto& bounds = raster->bounds;
-      const Mat2D placement =
-          Mat2D::translation(static_cast<float>(bounds.xmin) * kTwipsToPixels,
-                             static_cast<float>(bounds.ymin) * kTwipsToPixels) *
-          Mat2D::scaling(static_cast<float>(bounds.width()) * kTwipsToPixels,
-                         static_cast<float>(bounds.height()) * kTwipsToPixels);
-
-      DrawItem item;
-      item.texture = handle;
-      item.transform = zoom * world * placement;
-      item.color = color;
-      item.blend = child.blendMode();
-      out.push_back(item);
-    } else if (child.isContainer()) {
-      collect(static_cast<const DisplayObjectContainer&>(child), world, color, out, backend);
-    }
-  }
+void Stage::releaseTextures(Backend& backend) {
+  textures_.release(backend);
 }
 
 }  // namespace reflash

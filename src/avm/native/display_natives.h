@@ -59,10 +59,15 @@ class DisplayBridge {
   /// Object the AS3 value was created for (reverse of wrap()).
   static DisplayObjectContainer* unwrapContainer(Atom value);
 
+  /// `flash.display.DisplayObject`, the base class of every display object.
+  ClassObject* displayObjectClass() const noexcept { return display_object_class_; }
+
+  /// Makes `instance` the script object of `object` (used by `new Bitmap()`).
+  void bindInstance(Atom instance, DisplayObject* object);
+
  private:
   void onPlaced(DisplayObject& object);
   Atom createWrapper(DisplayObject* object, ClassObject* klass);
-  void bindInstance(Atom instance, DisplayObject* object);
 
   Vm& vm_;
   Stage& stage_;

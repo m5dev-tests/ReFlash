@@ -15,6 +15,8 @@ endif()
 
 find_package(ZLIB REQUIRED)
 find_package(LibLZMA REQUIRED)
+find_package(JPEG REQUIRED)
+find_package(PNG REQUIRED)
 
 add_library(reflash_warnings INTERFACE)
 if(MSVC)
@@ -29,12 +31,16 @@ add_library(reflash_core STATIC
   src/swf/tags.cpp
   src/swf/reader.cpp
   src/swf/shape.cpp
+  src/swf/inflate.cpp
+  src/swf/bitmap_tags.cpp
+  src/media/image.cpp
   src/render/surface.cpp
   src/render/rasterizer.cpp
   src/render/sw/backend_sw.cpp
   src/swf/display_tags.cpp
   src/render/displaylist.cpp
   src/avm/native/display_natives.cpp
+  src/avm/native/bitmap_natives.cpp
   src/core/gc.cpp
   src/core/name.cpp
   src/swf/abc.cpp
@@ -60,7 +66,7 @@ target_include_directories(reflash_core PUBLIC
 
 target_link_libraries(reflash_core
   PUBLIC ZLIB::ZLIB LibLZMA::LibLZMA
-  PRIVATE reflash_warnings
+  PRIVATE reflash_warnings JPEG::JPEG PNG::PNG
 )
 
 add_executable(swfdump tools/swfdump.cpp)
@@ -94,3 +100,7 @@ add_test(NAME avm2_natives COMMAND test_avm2_natives)
 add_executable(test_displaylist tests/test_displaylist.cpp)
 target_link_libraries(test_displaylist PRIVATE reflash_core reflash_warnings)
 add_test(NAME displaylist COMMAND test_displaylist)
+
+add_executable(test_bitmaps tests/test_bitmaps.cpp)
+target_link_libraries(test_bitmaps PRIVATE reflash_core reflash_warnings)
+add_test(NAME bitmaps COMMAND test_bitmaps)

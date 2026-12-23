@@ -192,6 +192,8 @@ std::optional<Rect> BitReader::readRect() {
   if (!xmin || !xmax || !ymin || !ymax) {
     return std::nullopt;
   }
+  // RECT records are byte aligned (SWF v19, "The RECT record").
+  alignToByte();
   return Rect{*xmin, *xmax, *ymin, *ymax};
 }
 

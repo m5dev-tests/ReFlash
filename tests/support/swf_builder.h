@@ -81,6 +81,7 @@ class BitWriter {
     sb(nbits, rect.xmax);
     sb(nbits, rect.ymin);
     sb(nbits, rect.ymax);
+    align();
   }
 
   /// MATRIX record; identity fields are omitted exactly like a compiler would.

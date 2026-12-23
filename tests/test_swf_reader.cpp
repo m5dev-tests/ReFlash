@@ -93,6 +93,7 @@ class BitWriter {
     sb(nbits, rect.xmax);
     sb(nbits, rect.ymin);
     sb(nbits, rect.ymax);
+    align();
   }
 
   void align() {

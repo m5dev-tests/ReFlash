@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -49,6 +50,9 @@ struct FlattenedShape {
 struct RasterOptions {
   /// Zoom on top of the SWF mapping of 20 twips per pixel (1.0 = 1:1).
   float scale{1.0f};
+  /// Resolves a bitmap fill's character id to decoded pixels (premultiplied
+  /// RGBA8). Fills whose bitmap is missing draw magenta so gaps stay visible.
+  std::function<const Surface*(std::uint16_t character_id)> bitmap_lookup;
   bool antialias{true};
   /// Sub-scanlines per pixel row; 1 gives hard edges.
   unsigned vertical_samples{4};
