@@ -13,20 +13,43 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
 endif()
 
+find_package(ZLIB REQUIRED)
+find_package(LibLZMA REQUIRED)
+
+add_library(reflash_warnings INTERFACE)
+if(MSVC)
+  target_compile_options(reflash_warnings INTERFACE /W4 /permissive-)
+else()
+  target_compile_options(reflash_warnings INTERFACE -Wall -Wextra)
+endif()
+
 add_library(reflash_core STATIC
   src/core/player.cpp
+  src/swf/stream.cpp
+  src/swf/tags.cpp
+  src/swf/reader.cpp
+  src/swf/shape.cpp
 )
 
-target_include_directories(reflash_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(reflash_core PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
 
-if(MSVC)
-  target_compile_options(reflash_core PRIVATE /W4 /permissive-)
-else()
-  target_compile_options(reflash_core PRIVATE -Wall -Wextra)
-endif()
+target_link_libraries(reflash_core
+  PUBLIC ZLIB::ZLIB LibLZMA::LibLZMA
+  PRIVATE reflash_warnings
+)
+
+add_executable(swfdump tools/swfdump.cpp)
+target_link_libraries(swfdump PRIVATE reflash_core reflash_warnings)
 
 enable_testing()
 
 add_executable(test_sanity tests/test_sanity.cpp)
-target_link_libraries(test_sanity PRIVATE reflash_core)
+target_link_libraries(test_sanity PRIVATE reflash_core reflash_warnings)
 add_test(NAME sanity COMMAND test_sanity)
+
+add_executable(test_swf_reader tests/test_swf_reader.cpp)
+target_link_libraries(test_swf_reader PRIVATE reflash_core reflash_warnings)
+add_test(NAME swf_reader COMMAND test_swf_reader)
