@@ -1,11 +1,13 @@
 #include "avm/avm1/clip.h"
 
 #include <algorithm>
+#include <fstream>
 #include <cmath>
 #include <cstdlib>
 #include <string>
 #include <utility>
 
+#include "avm/avm1/shared_object.h"
 #include "render/displaylist.h"
 
 namespace reflash::avm1 {
@@ -94,6 +96,7 @@ bool ClipObject::trySetProperty(avm2::MethodEnv* env, StringId name, Atom value)
 
 Runtime::Runtime(MovieDefinition& movie, Stage& stage)
     : movie_(&movie), stage_(&stage), root_(&stage.root()) {
+  setMovieIdentity(movie_identity_);
   buildGlobals();
 }
 
@@ -196,6 +199,107 @@ void Runtime::buildGlobals() {
                                 return Atom::makeDouble(value);
                               }));
 
+  setGlobal("loadMovie", FunctionObject::makeNative(
+                             "loadMovie", [](Runtime& runtime, Atom, std::span<const Atom> args) {
+                               if (args.size() < 2) {
+                                 return Atom::undefined();
+                               }
+                               DisplayObject* target = runtime.resolveClip(args[1]);
+                               if (target == nullptr) {
+                                 target = runtime.resolveTarget(toString(args[1]),
+                                                                runtime.currentTarget());
+                               }
+                               if (target != nullptr) {
+                                 (void)runtime.loadMovieInto(*target, toString(args[0]));
+                               }
+                               return Atom::undefined();
+                             }));
+  setGlobal("loadMovieNum", FunctionObject::makeNative(
+                                "loadMovieNum", [](Runtime& runtime, Atom,
+                                                   std::span<const Atom> args) {
+                                  if (args.size() < 2) {
+                                    return Atom::undefined();
+                                  }
+                                  (void)runtime.loadMovieIntoLevel(toString(args[0]),
+                                                                   args[1].toInt32());
+                                  return Atom::undefined();
+                                }));
+  setGlobal("unloadMovieNum", FunctionObject::makeNative(
+                                  "unloadMovieNum", [](Runtime& runtime, Atom,
+                                                       std::span<const Atom> args) {
+                                    if (!args.empty()) {
+                                      runtime.unloadMovieLevel(args[0].toInt32());
+                                    }
+                                    return Atom::undefined();
+                                  }));
+  setGlobal("MovieClipLoader", FunctionObject::makeNative(
+                                   "MovieClipLoader", [](Runtime& runtime, Atom,
+                                                         std::span<const Atom>) {
+                                     return runtime.makeMovieClipLoader();
+                                   }));
+
+  // Key: isDown/getCode plus the onKeyDown/onKeyUp listener list.
+  {
+    Atom key = makeObject();
+    if (auto* key_object = asScriptObject(key)) {
+      key_object->setProperty(
+          nullptr, internName("isDown"),
+          FunctionObject::makeNative("isDown", [](Runtime& runtime, Atom,
+                                                  std::span<const Atom> args) {
+            return Atom::boolean(!args.empty() && runtime.isKeyDown(args[0].toInt32()));
+          }));
+      key_object->setProperty(
+          nullptr, internName("getCode"),
+          FunctionObject::makeNative("getCode", [](Runtime& runtime, Atom,
+                                                   std::span<const Atom>) {
+            return Atom::makeInt(runtime.lastKeyCode());
+          }));
+      key_object->setProperty(
+          nullptr, internName("addListener"),
+          FunctionObject::makeNative("addListener", [](Runtime& runtime, Atom,
+                                                       std::span<const Atom> args) {
+            if (!args.empty() &&
+                std::find(runtime.key_listeners_.begin(), runtime.key_listeners_.end(),
+                          args[0]) == runtime.key_listeners_.end()) {
+              runtime.key_listeners_.push_back(args[0]);
+            }
+            return Atom::boolean(true);
+          }));
+      key_object->setProperty(
+          nullptr, internName("removeListener"),
+          FunctionObject::makeNative("removeListener", [](Runtime& runtime, Atom,
+                                                          std::span<const Atom> args) {
+            if (!args.empty()) {
+              runtime.key_listeners_.erase(
+                  std::remove(runtime.key_listeners_.begin(), runtime.key_listeners_.end(),
+                              args[0]),
+                  runtime.key_listeners_.end());
+            }
+            return Atom::boolean(true);
+          }));
+      setGlobal("Key", key);
+    }
+  }
+
+  // SharedObject.getLocal(name, [localPath]): persistent per-movie storage.
+  {
+    Atom shared_object = makeObject();
+    auto* object = static_cast<avm2::ScriptObject*>(shared_object.asObject());
+    object->setProperty(nullptr, internName("getLocal"),
+                        FunctionObject::makeNative(
+                            "getLocal", [](Runtime& runtime, Atom,
+                                           std::span<const Atom> args) -> Atom {
+                              if (args.empty()) {
+                                return Atom::undefined();
+                              }
+                              const std::string name = toString(args[0]);
+                              const std::string local_path =
+                                  args.size() > 1 ? toString(args[1]) : std::string{};
+                              return runtime.getLocalSharedObject(name, local_path);
+                            }));
+    setGlobal("SharedObject", shared_object);
+  }
+
   // _root / _level0 point at the main timeline.
   Atom root_value = clipValue(*root_);
   setGlobal("_root", root_value);
@@ -217,11 +321,57 @@ void Runtime::installHooks() {
   // Frame scripts run whenever the playhead enters a frame, including sprite
   // timelines (child clips inherit the sink through dispatchPlacement).
   root_->setFrameScriptHook(this);
+  installHooksOn(*root_);
   // Movie-level DoInitAction blocks run once, before the first frame.
   for (const auto& actions : movie_->init_actions) {
     (void)runScript(*root_, actions);
   }
   seedTextFields();
+}
+
+void Runtime::startPlayback() {
+  if (started_) {
+    return;
+  }
+  started_ = true;
+  installHooks();
+  // The stage's constructor placed frame 1 before the hooks existed, so replay
+  // the placements: that registers clip actions and fires their load events.
+  root_->rebuild();
+  // rebuild() ran the root's frame-1 actions; nested clips still need theirs.
+  for (const auto& child : root_->children()) {
+    startTimeline(*child);
+  }
+}
+
+void Runtime::startTimeline(DisplayObject& object) {
+  if (auto* clip = dynamic_cast<MovieClipObject*>(&object)) {
+    const CharacterDictionary& characters =
+        clip->dictionary() != nullptr ? *clip->dictionary() : movie_->characters;
+    if (const auto* sprite = characters.findSprite(clip->characterId())) {
+      runInitActions(object, *sprite);
+    }
+    if (const swf::TimelineFrame* frame = clip->frameAt(clip->currentFrame())) {
+      runFrameActions(*clip, *frame);
+    }
+  }
+  if (object.isContainer()) {
+    for (const auto& child : static_cast<DisplayObjectContainer&>(object).children()) {
+      startTimeline(*child);
+    }
+  }
+}
+
+void Runtime::installHooksOn(DisplayObject& object) {
+  auto* clip = dynamic_cast<MovieClipObject*>(&object);
+  if (clip == nullptr) {
+    return;
+  }
+  clip->setFrameScriptHook(this);
+  clip->setPlaceHook(stage_->placeHookRef());
+  for (std::size_t i = 0; i < clip->childCount(); ++i) {
+    installHooksOn(*clip->childAt(i));
+  }
 }
 
 void Runtime::advance(double delta_ms) {
@@ -281,7 +431,9 @@ void Runtime::dispatchPlacement(DisplayObject& object, const swf::PlaceObjectTag
   }
   if (auto* clip = dynamic_cast<MovieClipObject*>(&object)) {
     // DoInitAction blocks run once, the first time the sprite appears.
-    if (const auto* sprite = movie_->characters.findSprite(clip->characterId())) {
+    const CharacterDictionary& characters =
+        clip->dictionary() != nullptr ? *clip->dictionary() : movie_->characters;
+    if (const auto* sprite = characters.findSprite(clip->characterId())) {
       runInitActions(object, *sprite);
     }
     clip->setFrameScriptHook(this);
@@ -383,6 +535,11 @@ Atom Runtime::getVariable(std::string_view path, std::span<const Atom> scope, At
         found_base = true;
       }
     }
+  }
+  if (!found_base && (parts[0] == "_root" || parts[0] == "_level0")) {
+    // `_root` is per movie: inside a loadMovie() target it is that clip.
+    base = clipValue(*rootFor(currentTarget()));
+    found_base = true;
   }
   if (!found_base) {
     if (DisplayObject* clip = resolveTarget(parts[0], currentTarget())) {
@@ -602,7 +759,7 @@ DisplayObject* Runtime::resolveTarget(std::string_view path, DisplayObject* rela
   DisplayObject* current = relative_to != nullptr ? relative_to : root_;
   std::size_t index = 0;
   if (parts[0] == "_root" || parts[0] == "_level0") {
-    current = root_;
+    current = rootFor(relative_to != nullptr ? relative_to : currentTarget());
     index = 1;
   } else if (parts[0] == "_parent") {
     current = current->parent() != nullptr ? current->parent() : root_;
@@ -709,6 +866,611 @@ void Runtime::callFrameScript(Atom frame, DisplayObject* target) {
   }
 }
 
+// --- input -----------------------------------------------------------------
+
+namespace {
+
+// BUTTONCONDACTION condition bits.
+constexpr std::uint16_t kCondIdleToOverUp = 0x0001;
+constexpr std::uint16_t kCondOverUpToIdle = 0x0002;
+constexpr std::uint16_t kCondOverUpToOverDown = 0x0004;
+constexpr std::uint16_t kCondOverDownToOverUp = 0x0008;
+constexpr std::uint16_t kCondOverDownToOutDown = 0x0010;
+constexpr std::uint16_t kCondKeyPress = 0x0200;
+
+void collectButtons(DisplayObject& object, std::vector<ButtonObject*>& out) {
+  if (object.isButton()) {
+    out.push_back(static_cast<ButtonObject*>(&object));
+  }
+  if (object.isContainer()) {
+    for (const auto& child : static_cast<DisplayObjectContainer&>(object).children()) {
+      collectButtons(*child, out);
+    }
+  }
+}
+
+/// Finds the topmost button whose hit area contains `point` (stage pixels).
+ButtonObject* findButton(const DisplayObject& object, const Mat2D& parent_world, Vec2 point) {
+  if (!object.visible()) {
+    return nullptr;
+  }
+  if (object.isButton()) {
+    const auto inverse = parent_world.inverse();
+    if (inverse && static_cast<const ButtonObject&>(object).hitTest(inverse->apply(point))) {
+      return const_cast<ButtonObject*>(static_cast<const ButtonObject*>(&object));
+    }
+  }
+  if (object.isContainer()) {
+    const auto& children = static_cast<const DisplayObjectContainer&>(object).children();
+    const Mat2D world = parent_world * object.transform();
+    for (auto it = children.rbegin(); it != children.rend(); ++it) {
+      if (ButtonObject* found = findButton(**it, world, point)) {
+        return found;
+      }
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+Vec2 Runtime::pointInObjectSpace(const DisplayObject& object, double x, double y) const {
+  Mat2D world;
+  for (const DisplayObject* node = &object; node->parent() != nullptr; node = node->parent()) {
+    world = node->transform() * world;
+  }
+  const auto inverse = world.inverse();
+  return inverse ? inverse->apply(Vec2{static_cast<float>(x), static_cast<float>(y)})
+                 : Vec2{static_cast<float>(x), static_cast<float>(y)};
+}
+
+namespace {
+
+/// Topmost edit text whose bounds contain `point` (stage pixels).
+EditTextObject* findEditText(const DisplayObject& object, const Mat2D& parent_world, Vec2 point) {
+  if (!object.visible()) {
+    return nullptr;
+  }
+  if (object.isEditText()) {
+    const auto inverse = parent_world.inverse();
+    if (inverse) {
+      const auto& edit = static_cast<const EditTextObject&>(object);
+      const swf::Rect& bounds = edit.definition().bounds;
+      const Vec2 local = inverse->apply(point);
+      const float x = local.x * swf::kTwipsPerPixel;
+      const float y = local.y * swf::kTwipsPerPixel;
+      if (x >= static_cast<float>(bounds.xmin) && x <= static_cast<float>(bounds.xmax) &&
+          y >= static_cast<float>(bounds.ymin) && y <= static_cast<float>(bounds.ymax)) {
+        return const_cast<EditTextObject*>(&edit);
+      }
+    }
+  }
+  if (object.isContainer()) {
+    const auto& children = static_cast<const DisplayObjectContainer&>(object).children();
+    const Mat2D world = parent_world * object.transform();
+    for (auto it = children.rbegin(); it != children.rend(); ++it) {
+      if (EditTextObject* found = findEditText(**it, world, point)) {
+        return found;
+      }
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+EditTextObject* Runtime::editTextAt(double x, double y) const {
+  const Vec2 point{static_cast<float>(x), static_cast<float>(y)};
+  const auto& children = root_->children();
+  for (auto it = children.rbegin(); it != children.rend(); ++it) {
+    if (EditTextObject* found = findEditText(**it, Mat2D{}, point)) {
+      return found;
+    }
+  }
+  return nullptr;
+}
+
+void Runtime::focusEditText(double x, double y) {
+  focused_edit_ = editTextAt(x, y);
+}
+
+void Runtime::insertText(std::string_view text) {
+  if (focused_edit_ == nullptr || text.empty()) {
+    return;
+  }
+  std::string updated = focused_edit_->text();
+  updated.append(text);
+  focused_edit_->setText(std::move(updated));
+}
+
+void Runtime::backspaceText() {
+  if (focused_edit_ == nullptr) {
+    return;
+  }
+  std::string updated = focused_edit_->text();
+  if (updated.empty()) {
+    return;
+  }
+  // UTF-8 aware: drop a whole trailing code point.
+  std::size_t cut = updated.size() - 1;
+  while (cut > 0 && (static_cast<unsigned char>(updated[cut]) & 0xC0u) == 0x80u) {
+    --cut;
+  }
+  updated.resize(cut);
+  focused_edit_->setText(std::move(updated));
+}
+
+ButtonObject* Runtime::buttonAt(double x, double y) const {
+  const Vec2 point{static_cast<float>(x), static_cast<float>(y)};
+  const auto& children = root_->children();
+  for (auto it = children.rbegin(); it != children.rend(); ++it) {
+    if (ButtonObject* found = findButton(**it, Mat2D{}, point)) {
+      return found;
+    }
+  }
+  return nullptr;
+}
+
+void Runtime::setMousePosition(double x, double y) {
+  mouse_x_ = x;
+  mouse_y_ = y;
+}
+
+void Runtime::mouseMove(double x, double y) {
+  setMousePosition(x, y);
+  ButtonObject* hovered = buttonAt(x, y);
+  if (hovered != hovered_button_) {
+    if (hovered_button_ != nullptr && pressed_button_ == nullptr) {
+      hovered_button_->setState(ButtonObject::State::Up);
+      runButtonConditions(*hovered_button_, kCondOverUpToIdle);
+    }
+    hovered_button_ = hovered;
+    if (hovered_button_ != nullptr) {
+      hovered_button_->setState(pressed_button_ == hovered_button_
+                                    ? ButtonObject::State::Down
+                                    : ButtonObject::State::Over);
+      if (pressed_button_ == nullptr) {
+        runButtonConditions(*hovered_button_, kCondIdleToOverUp);
+      }
+    }
+  }
+  for (const auto& entry : clip_actions_) {
+    fireClipEvent(const_cast<DisplayObject&>(*entry.first), swf::ClipEventMouseMove);
+  }
+}
+
+void Runtime::mouseDown() {
+  ButtonObject* button = buttonAt(mouse_x_, mouse_y_);
+  if (button != nullptr) {
+    pressed_button_ = button;
+    button->setState(ButtonObject::State::Down);
+    runButtonConditions(*button, kCondOverUpToOverDown);
+  }
+  for (const auto& entry : clip_actions_) {
+    fireClipEvent(const_cast<DisplayObject&>(*entry.first), swf::ClipEventMouseDown);
+  }
+}
+
+void Runtime::mouseUp() {
+  ButtonObject* button = pressed_button_;
+  pressed_button_ = nullptr;
+  if (button != nullptr) {
+    const bool inside = buttonAt(mouse_x_, mouse_y_) == button;
+    button->setState(inside ? ButtonObject::State::Over : ButtonObject::State::Up);
+    hovered_button_ = inside ? button : nullptr;
+    runButtonConditions(*button, inside ? kCondOverDownToOverUp : kCondOverDownToOutDown);
+  }
+  for (const auto& entry : clip_actions_) {
+    fireClipEvent(const_cast<DisplayObject&>(*entry.first), swf::ClipEventMouseUp);
+  }
+}
+
+void Runtime::mouseWheel(int delta) {
+  // AVM1 has no wheel event; report it so hosts can see unsupported input.
+  (void)delta;
+}
+
+void Runtime::keyDown(int key_code) {
+  last_key_code_ = key_code;
+  keys_down_.insert(key_code);
+  for (const auto& entry : clip_actions_) {
+    fireClipEvent(const_cast<DisplayObject&>(*entry.first), swf::ClipEventKeyDown);
+  }
+  // Key-press button handlers match on the key code.
+  std::vector<ButtonObject*> buttons;
+  collectButtons(*root_, buttons);
+  for (ButtonObject* button : buttons) {
+    if (button->definition() == nullptr) {
+      continue;
+    }
+    for (const auto& condition : button->definition()->conditions) {
+      if ((condition.conditions & kCondKeyPress) != 0 && condition.key_code == key_code) {
+        (void)runScript(*button, condition.actions);
+      }
+    }
+  }
+  for (const Atom listener : key_listeners_) {
+    const Atom handler = getMember(listener, "onKeyDown");
+    if (isFunction(handler)) {
+      (void)callFunction(handler, listener, {});
+    }
+  }
+}
+
+void Runtime::keyUp(int key_code) {
+  keys_down_.erase(key_code);
+  for (const auto& entry : clip_actions_) {
+    fireClipEvent(const_cast<DisplayObject&>(*entry.first), swf::ClipEventKeyUp);
+  }
+  for (const Atom listener : key_listeners_) {
+    const Atom handler = getMember(listener, "onKeyUp");
+    if (isFunction(handler)) {
+      (void)callFunction(handler, listener, {});
+    }
+  }
+}
+
+bool Runtime::isKeyDown(int key_code) const {
+  return keys_down_.find(key_code) != keys_down_.end();
+}
+
+void Runtime::runButtonConditions(DisplayObject& button, std::uint16_t condition_mask) {
+  const auto* definition = dynamic_cast<const ButtonObject*>(&button) != nullptr
+                               ? static_cast<const ButtonObject&>(button).definition()
+                               : nullptr;
+  if (definition == nullptr) {
+    return;
+  }
+  for (const auto& condition : definition->conditions) {
+    if ((condition.conditions & condition_mask) != 0) {
+      (void)runScript(button, condition.actions);
+    }
+  }
+}
+
+// --- external movies -------------------------------------------------------
+
+void Runtime::setMovieBase(std::filesystem::path base) {
+  movie_base_ = std::move(base);
+}
+
+void Runtime::setMovieIdentity(std::string identity) {
+  movie_identity_ = identity.empty() ? std::string{"anonymous"} : identity;
+  shared_object_hash_ = movieIdentityHash(movie_identity_);
+  std::error_code error;
+  const std::filesystem::path path{movie_identity_};
+  const bool looks_like_path = movie_identity_.find("://") == std::string::npos;
+  if (looks_like_path) {
+    auto parent = path.parent_path();
+    movie_base_ = parent.empty() ? std::filesystem::current_path(error) : parent;
+  } else {
+    // URLs: keep everything up to the last slash as the base.
+    const auto slash = movie_identity_.rfind('/');
+    movie_base_ = slash == std::string::npos ? std::filesystem::path{} 
+                                             : std::filesystem::path{movie_identity_.substr(0, slash)};
+  }
+}
+
+std::string Runtime::resolveUrl(std::string_view url) const {
+  if (url.empty()) {
+    return {};
+  }
+  const std::string text{url};
+  if (text.find("://") != std::string::npos || text.rfind("file:", 0) == 0) {
+    return text;
+  }
+  const std::filesystem::path path{text};
+  if (path.is_absolute()) {
+    return path.lexically_normal().string();
+  }
+  if (movie_base_.empty()) {
+    return path.lexically_normal().string();
+  }
+  return (movie_base_ / path).lexically_normal().string();
+}
+
+DisplayObject* Runtime::rootFor(const DisplayObject* clip) const {
+  for (const DisplayObject* node = clip; node != nullptr; node = node->parent()) {
+    const auto found = movie_roots_.find(node);
+    if (found != movie_roots_.end()) {
+      return found->second;
+    }
+  }
+  return root_;
+}
+
+bool Runtime::loadMovieInto(DisplayObject& clip, std::string_view url) {
+  auto* target = dynamic_cast<MovieClipObject*>(&clip);
+  if (target == nullptr) {
+    warn("loadMovie: target is not a movie clip");
+    return false;
+  }
+  const std::string resolved = resolveUrl(url);
+  std::optional<std::vector<std::uint8_t>> bytes;
+  if (loader_) {
+    bytes = loader_(resolved);
+  } else if (resolved.find("://") != std::string::npos) {
+    warn("loadMovie: no network loader configured for '" + resolved + "'");
+    return false;
+  } else {
+    std::ifstream input{resolved, std::ios::binary};
+    if (input) {
+      bytes = std::vector<std::uint8_t>{std::istreambuf_iterator<char>(input),
+                                        std::istreambuf_iterator<char>()};
+    }
+  }
+  if (!bytes.has_value()) {
+    warn("loadMovie: cannot read '" + resolved + "'");
+    return false;
+  }
+
+  swf::Diagnostic diagnostic;
+  const auto reader = swf::Reader::open(*bytes, &diagnostic);
+  if (!reader) {
+    warn("loadMovie: '" + resolved + "': " + diagnostic.message);
+    return false;
+  }
+  auto definition = buildMovieDefinition(*reader, &diagnostic);
+  if (!definition) {
+    warn("loadMovie: '" + resolved + "': " + diagnostic.message);
+    return false;
+  }
+
+  auto loaded = std::make_unique<LoadedMovie>();
+  loaded->identity = resolved;
+  loaded->definition = std::move(*definition);
+
+  // The clip becomes a movie root before its scripts run, so `_root` inside the
+  // loaded movie already means "this clip".
+  movie_roots_[target] = target;
+
+  // Movie-level DoInitAction blocks run once, before frame 1.
+  for (const auto& actions : loaded->definition.init_actions) {
+    (void)runScript(*target, actions);
+  }
+  target->adoptTimeline(loaded->definition.characters, &loaded->definition.frames,
+                        loaded->definition.frame_count, &loaded->definition.frame_labels);
+  // DoInitAction blocks of sprites are handled by dispatchPlacement, which uses
+  // the clip's own dictionary from here on.
+  loaded_movies_.push_back(std::move(loaded));
+  return true;
+}
+
+bool Runtime::loadMovieIntoLevel(std::string_view url, int level) {
+  if (level <= 0) {
+    return loadMovieInto(*root_, url);
+  }
+  const std::string name = "_level" + std::to_string(level);
+  DisplayObject* target = childClip(*root_, name);
+  if (target == nullptr) {
+    auto clip = std::make_unique<MovieClipObject>(movie_->characters, &movie_->frames,
+                                                  movie_->frame_count, &movie_->frame_labels, 0);
+    clip->setName(name);
+    // Levels stack above ordinary depths (Flash reserves 16384 and up).
+    clip->setDepth(static_cast<std::uint16_t>(16384 + std::min(level, 100)));
+    clip->setPlaceHook(stage_->placeHookRef());
+    clip->setFrameScriptHook(this);
+    target = root_->addChild(std::move(clip));
+  }
+  return loadMovieInto(*target, url);
+}
+
+void Runtime::unloadMovie(DisplayObject& clip) {
+  if (auto* target = dynamic_cast<MovieClipObject*>(&clip)) {
+    target->unloadTimeline();
+    movie_roots_.erase(target);
+  }
+}
+
+void Runtime::unloadMovieLevel(int level) {
+  if (level <= 0) {
+    return;
+  }
+  const std::string name = "_level" + std::to_string(level);
+  if (DisplayObject* target = childClip(*root_, name)) {
+    unloadMovie(*target);
+  }
+}
+
+void Runtime::fireLoaderEvent(Atom loader, std::string_view event, DisplayObject* target,
+                              double loaded, double total, std::string_view error) {
+  auto* loader_object = asScriptObject(loader);
+  if (loader_object == nullptr) {
+    return;
+  }
+  const auto found = loader_listeners_.find(loader_object);
+  if (found == loader_listeners_.end()) {
+    return;
+  }
+  const Atom target_value = target != nullptr ? clipValue(*target) : Atom::undefined();
+  for (const Atom listener : found->second) {
+    const Atom handler = getMember(listener, event);
+    if (!isFunction(handler)) {
+      continue;
+    }
+    std::vector<Atom> args{target_value};
+    if (event == "onLoadError") {
+      args.push_back(makeString(error));
+    } else if (event != "onLoadInit") {
+      args.push_back(Atom::makeDouble(loaded));
+      args.push_back(Atom::makeDouble(total));
+    }
+    (void)callFunction(handler, listener, args);
+  }
+}
+
+Atom Runtime::makeMovieClipLoader() {
+  Atom loader = makeObject();
+  auto* object = static_cast<avm2::ScriptObject*>(loader.asObject());
+  loader_listeners_[object] = {};
+
+  object->setProperty(
+      nullptr, internName("loadClip"),
+      FunctionObject::makeNative("loadClip", [](Runtime& runtime, Atom self,
+                                                std::span<const Atom> args) -> Atom {
+        if (args.size() < 2) {
+          return Atom::boolean(false);
+        }
+        const std::string url = toString(args[0]);
+        DisplayObject* target = runtime.resolveClip(args[1]);
+        if (target == nullptr) {
+          target = runtime.resolveTarget(toString(args[1]), runtime.currentTarget());
+        }
+        if (target == nullptr) {
+          runtime.fireLoaderEvent(self, "onLoadError", nullptr, 0.0, 0.0, "TargetNotFound");
+          return Atom::boolean(false);
+        }
+        // The load is synchronous, so the whole event sequence happens here.
+        runtime.fireLoaderEvent(self, "onLoadStart", target, 0.0, 0.0);
+        const bool ok = runtime.loadMovieInto(*target, url);
+        if (!ok) {
+          runtime.fireLoaderEvent(self, "onLoadError", target, 0.0, 0.0, "URLNotFound");
+          return Atom::boolean(false);
+        }
+        const auto total = static_cast<double>(runtime.loadedMovieCount());
+        runtime.fireLoaderEvent(self, "onLoadProgress", target, total, total);
+        runtime.fireLoaderEvent(self, "onLoadComplete", target, total, total);
+        // onLoadInit fires last: the loaded movie's frame 1 has already run.
+        runtime.fireLoaderEvent(self, "onLoadInit", target, total, total);
+        return Atom::boolean(true);
+      }));
+
+  object->setProperty(
+      nullptr, internName("addListener"),
+      FunctionObject::makeNative("addListener", [](Runtime& runtime, Atom self,
+                                                   std::span<const Atom> args) {
+        if (args.empty()) {
+          return Atom::boolean(false);
+        }
+        if (auto* loader_object = asScriptObject(self)) {
+          auto& listeners = runtime.loader_listeners_[loader_object];
+          if (std::find(listeners.begin(), listeners.end(), args[0]) == listeners.end()) {
+            listeners.push_back(args[0]);
+          }
+        }
+        return Atom::boolean(true);
+      }));
+  object->setProperty(
+      nullptr, internName("removeListener"),
+      FunctionObject::makeNative("removeListener", [](Runtime& runtime, Atom self,
+                                                      std::span<const Atom> args) {
+        if (args.empty()) {
+          return Atom::boolean(false);
+        }
+        if (auto* loader_object = asScriptObject(self)) {
+          auto& listeners = runtime.loader_listeners_[loader_object];
+          listeners.erase(std::remove(listeners.begin(), listeners.end(), args[0]),
+                          listeners.end());
+        }
+        return Atom::boolean(true);
+      }));
+  object->setProperty(
+      nullptr, internName("unloadClip"),
+      FunctionObject::makeNative("unloadClip", [](Runtime& runtime, Atom,
+                                                  std::span<const Atom> args) {
+        if (args.empty()) {
+          return Atom::undefined();
+        }
+        if (DisplayObject* target = runtime.resolveClip(args[0])) {
+          runtime.unloadMovie(*target);
+        }
+        return Atom::undefined();
+      }));
+  object->setProperty(
+      nullptr, internName("getProgress"),
+      FunctionObject::makeNative("getProgress", [](Runtime& runtime, Atom,
+                                                   std::span<const Atom> args) {
+        DisplayObject* target = args.empty() ? nullptr : runtime.resolveClip(args[0]);
+        Atom progress = makeObject();
+        if (auto* object = asScriptObject(progress)) {
+          const double frames = target != nullptr && target->isMovieClip()
+                                    ? static_cast<double>(
+                                          static_cast<MovieClipObject*>(target)->loadedFrames())
+                                    : 0.0;
+          object->setProperty(nullptr, internName("bytesLoaded"), Atom::makeDouble(frames));
+          object->setProperty(nullptr, internName("bytesTotal"), Atom::makeDouble(frames));
+        }
+        return progress;
+      }));
+  return loader;
+}
+
+// --- shared objects --------------------------------------------------------
+
+Atom Runtime::getLocalSharedObject(std::string_view name, std::string_view local_path) {
+  std::string key{name};
+  if (!local_path.empty()) {
+    // localPath namespaces the same name for different paths of one movie.
+    key = std::string{local_path} + "/" + key;
+  }
+  for (const auto& entry : shared_objects_) {
+    if (entry.name == key) {
+      return entry.object;
+    }
+  }
+
+  Atom data = loadSharedObjectFile(sharedObjectHash(), key);
+  if (!data.isObject() || !isScriptObjectKind(data.asObject()->kind) ||
+      data.asObject()->kind == GcKind::Array) {
+    data = makeObject();
+  }
+
+  Atom object = makeObject();
+  auto* shared_object = static_cast<avm2::ScriptObject*>(object.asObject());
+  shared_object->setProperty(nullptr, internName("data"), data);
+
+  shared_object->setProperty(
+      nullptr, internName("flush"),
+      FunctionObject::makeNative("flush", [this, key](Runtime&, Atom, std::span<const Atom>) {
+        return Atom::boolean(flushSharedObject(key));
+      }));
+  shared_object->setProperty(
+      nullptr, internName("clear"),
+      FunctionObject::makeNative("clear", [this, key](Runtime& runtime, Atom,
+                                                      std::span<const Atom>) {
+        for (auto& entry : shared_objects_) {
+          if (entry.name != key) {
+            continue;
+          }
+          // Reset `.data` to a fresh object and drop the file.
+          Atom fresh = makeObject();
+          entry.data = fresh;
+          if (auto* so = asScriptObject(entry.object)) {
+            so->setProperty(nullptr, internName("data"), fresh);
+          }
+          removeSharedObjectFile(runtime.sharedObjectHash(), key);
+        }
+        return Atom::undefined();
+      }));
+  shared_object->setProperty(
+      nullptr, internName("getSize"),
+      FunctionObject::makeNative("getSize", [](Runtime&, Atom, std::span<const Atom>) {
+        // Persistence is JSON, so the exact byte count is not meaningful.
+        return Atom::makeInt(0);
+      }));
+
+  shared_objects_.push_back(SharedObjectEntry{key, object, data});
+  return object;
+}
+
+bool Runtime::flushSharedObject(std::string_view name) {
+  for (const auto& entry : shared_objects_) {
+    if (entry.name != name) {
+      continue;
+    }
+    return saveSharedObjectFile(sharedObjectHash(), entry.name, entry.data);
+  }
+  return false;
+}
+
+void Runtime::flushSharedObjects() {
+  for (const auto& entry : shared_objects_) {
+    if (!saveSharedObjectFile(sharedObjectHash(), entry.name, entry.data)) {
+      warn("cannot write shared object '" + entry.name + "'");
+    }
+  }
+}
+
 // --- clip methods ----------------------------------------------------------
 
 Atom Runtime::clipMethod(DisplayObject& clip, std::string_view name) {
@@ -787,6 +1549,27 @@ Atom Runtime::clipMethod(DisplayObject& clip, std::string_view name) {
     return bind("attachMovie", [](Runtime& runtime, Atom, std::span<const Atom>) {
       runtime.warn("attachMovie is not supported yet");
       return Atom::undefined();
+    });
+  }
+  if (name == "loadMovie") {
+    return bind("loadMovie", [target](Runtime& runtime, Atom, std::span<const Atom> args) {
+      if (!args.empty()) {
+        (void)runtime.loadMovieInto(*target, toString(args[0]));
+      }
+      return Atom::undefined();
+    });
+  }
+  if (name == "unloadMovie") {
+    return bind("unloadMovie", [target](Runtime& runtime, Atom, std::span<const Atom>) {
+      runtime.unloadMovie(*target);
+      return Atom::undefined();
+    });
+  }
+  if (name == "getBytesLoaded" || name == "getBytesTotal") {
+    return bind(std::string{name}, [target](Runtime&, Atom, std::span<const Atom>) {
+      const auto* movie_clip = dynamic_cast<const MovieClipObject*>(target);
+      const auto frames = movie_clip != nullptr ? movie_clip->loadedFrames() : 0;
+      return Atom::makeInt(static_cast<std::int32_t>(frames));
     });
   }
   if (name == "hitTest") {
@@ -887,7 +1670,12 @@ bool Runtime::readClipProperty(const DisplayObject& clip, std::string_view name,
   }
   if (name == "_parent" || name == "_root" || name == "_level0") {
     DisplayObject* target = clip.parent() != nullptr ? clip.parent() : root_;
-    out = clipValue(name == "_root" || name == "_level0" ? *root_ : *target);
+    out = clipValue(name == "_root" || name == "_level0" ? *rootFor(&clip) : *target);
+    return true;
+  }
+  if (name == "_xmouse" || name == "_ymouse") {
+    const Vec2 local = pointInObjectSpace(clip, mouse_x_, mouse_y_);
+    out = Atom::makeDouble(name == "_xmouse" ? local.x : local.y);
     return true;
   }
   if (name == "_width" || name == "_height") {

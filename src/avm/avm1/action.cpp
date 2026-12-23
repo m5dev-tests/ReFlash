@@ -1618,11 +1618,32 @@ Result Machine::runLoop(std::size_t stop_depth) {
         continue;
       }
       case kGetURL2: {
+        // Flags: 0x01 GET, 0x40 loadMovie, 0x80 loadVariables.
+        std::uint8_t flags = 0;
+        if (!code.u8(flags)) {
+          return fail("GetURL2: truncated flags");
+        }
+        current.ip += code.position() - 1;
         Atom window;
         Atom url;
         (void)pop(window);
         (void)pop(url);
-        runtime_.warn("GetURL2 is not supported yet");
+        if ((flags & 0x40) != 0) {
+          // loadMovie: the second operand is the target clip or level.
+          DisplayObject* target = runtime_.resolveClip(window);
+          if (target == nullptr) {
+            target = runtime_.resolveTarget(toString(window), runtime_.currentTarget());
+          }
+          if (target != nullptr) {
+            (void)runtime_.loadMovieInto(*target, toString(url));
+          } else {
+            runtime_.warn("GetURL2: unknown loadMovie target '" + toString(window) + "'");
+          }
+        } else if ((flags & 0x80) != 0) {
+          runtime_.warn("GetURL2: loadVariables is not supported yet");
+        } else {
+          runtime_.warn("GetURL2(" + toString(url) + ") navigation is not supported yet");
+        }
         continue;
       }
       default:

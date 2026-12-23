@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -156,6 +158,114 @@ class Runtime : public FrameScriptSink {
   bool readClipProperty(const DisplayObject& clip, std::string_view name, Atom& out);
   bool writeClipProperty(DisplayObject& clip, std::string_view name, Atom value);
 
+  // --- input ---------------------------------------------------------------
+
+  /// Pointer position in stage pixels (the coordinate space of _x/_y).
+  void setMousePosition(double x, double y);
+  double mouseX() const noexcept { return mouse_x_; }
+  double mouseY() const noexcept { return mouse_y_; }
+
+  /// Pointer transitions. Buttons under the pointer change state and run their
+  /// on(press)/on(release)/on(rollOver)/on(rollOut) handlers; clips receive
+  /// onMouseDown/onMouseUp/onMouseMove.
+  void mouseMove(double x, double y);
+  void mouseDown();
+  void mouseUp();
+  void mouseWheel(int delta);
+
+  /// Key transitions, keyed by AVM1 key codes (e.g. 32 for space).
+  void keyDown(int key_code);
+  void keyUp(int key_code);
+  bool isKeyDown(int key_code) const;
+  /// Last key pressed, for Key.getCode().
+  int lastKeyCode() const noexcept { return last_key_code_; }
+
+  /// Text input: clicking an edit text focuses it, then hosts feed it text.
+  EditTextObject* editTextAt(double x, double y) const;
+  void focusEditText(double x, double y);
+  void insertText(std::string_view text);
+  void backspaceText();
+  EditTextObject* focusedEditText() const noexcept { return focused_edit_; }
+
+  /// Stage point expressed in `object`'s own coordinate space.
+  Vec2 pointInObjectSpace(const DisplayObject& object, double x, double y) const;
+
+  /// Button under a stage point, or nullptr. Exposed for hosts and tests.
+  ButtonObject* buttonAt(double x, double y) const;
+
+  // --- external movies -----------------------------------------------------
+
+  /// Supplies movie bytes for a URL. Hosts override it to add networking; the
+  /// default reads local files relative to the parent movie's directory.
+  using LoaderFn = std::function<std::optional<std::vector<std::uint8_t>>(std::string_view url)>;
+  void setLoader(LoaderFn loader) { loader_ = std::move(loader); }
+
+  /// Directory relative URLs resolve against (defaults to the movie's own).
+  void setMovieBase(std::filesystem::path base);
+  const std::filesystem::path& movieBase() const noexcept { return movie_base_; }
+
+  /// Resolves `url` against the movie base (absolute paths and file:/http:
+  /// URLs pass through).
+  std::string resolveUrl(std::string_view url) const;
+
+  /// loadMovie: replaces `clip`'s timeline with the movie at `url`. Frame 1 of
+  /// the loaded movie is entered (its scripts run) before this returns.
+  bool loadMovieInto(DisplayObject& clip, std::string_view url);
+
+  /// loadMovieNum: level 0 targets the main timeline, higher levels get a
+  /// `_levelN` clip above everything else.
+  bool loadMovieIntoLevel(std::string_view url, int level);
+
+  /// unloadMovie / unloadMovieNum.
+  void unloadMovie(DisplayObject& clip);
+  void unloadMovieLevel(int level);
+
+  /// Creates a MovieClipLoader instance (loadClip/addListener/removeListener).
+  Atom makeMovieClipLoader();
+
+  /// Fires `event` on every listener registered with `loader`.
+  void fireLoaderEvent(Atom loader, std::string_view event, DisplayObject* target,
+                       double loaded, double total, std::string_view error = {});
+
+  /// The clip that is `_root` for `clip`: the nearest loaded-movie root, or the
+  /// main timeline.
+  DisplayObject* rootFor(const DisplayObject* clip) const;
+
+  /// Hooks the runtime into a freshly constructed stage and runs what the
+  /// stage's constructor already entered: clip load events and the first
+  /// frame's actions. Call this once, after the Stage exists.
+  void startPlayback();
+
+  /// Installs the place/frame hooks on `object` and every clip below it, so
+  /// clips created before installHooks() still run their scripts.
+  void installHooksOn(DisplayObject& object);
+  /// Load events and current-frame actions for a clip that predates the hooks.
+  void startTimeline(DisplayObject& object);
+  bool started_{false};
+
+  /// Number of movies loaded with loadMovie so far (diagnostics/tests).
+  std::size_t loadedMovieCount() const noexcept { return loaded_movies_.size(); }
+
+  // --- persistence ---------------------------------------------------------
+
+  /// Identity of the movie (file path or URL) that keys persistent storage.
+  void setMovieIdentity(std::string identity);
+  const std::string& movieIdentity() const noexcept { return movie_identity_; }
+  /// Hash of the identity used as the shared-object directory name.
+  const std::string& sharedObjectHash() const noexcept { return shared_object_hash_; }
+
+  /// `SharedObject.getLocal(name, [localPath])`: loads or creates the object.
+  Atom getLocalSharedObject(std::string_view name, std::string_view local_path);
+
+  /// Writes one shared object's `.data` back to disk.
+  bool flushSharedObject(std::string_view name);
+
+  /// Writes every shared object this runtime handed out (host shutdown).
+  void flushSharedObjects();
+
+  /// Number of distinct shared objects created so far (diagnostics/tests).
+  std::size_t sharedObjectCount() const noexcept { return shared_objects_.size(); }
+
   // --- timers --------------------------------------------------------------
 
   std::uint32_t startInterval(Atom callback, std::string function_name, std::string argument,
@@ -170,6 +280,7 @@ class Runtime : public FrameScriptSink {
   using TraceSink = std::function<void(std::string_view)>;
   void setTraceSink(TraceSink sink) { trace_sink_ = std::move(sink); }
   const std::vector<std::string>& traceLog() const noexcept { return trace_log_; }
+  void clearTraceLog() { trace_log_.clear(); }
   void trace(std::string_view line);
   /// Non-fatal problems (bad bytecode, missing clips) in the order they happened.
   const std::vector<std::string>& warnings() const noexcept { return warnings_; }
@@ -189,6 +300,8 @@ class Runtime : public FrameScriptSink {
   void buildGlobals();
   void bindClipActions(DisplayObject& object, const swf::PlaceObjectTag& place);
   void fireClipEvent(DisplayObject& object, std::uint16_t event);
+  /// Runs the button handlers whose BUTTONCONDACTION bits match `mask`.
+  void runButtonConditions(DisplayObject& button, std::uint16_t mask);
   void runInitActions(DisplayObject& object, const swf::SpriteDefinition& sprite);
   void seedTextFields();
 
@@ -201,7 +314,41 @@ class Runtime : public FrameScriptSink {
   std::vector<Atom> this_stack_;
   std::vector<DisplayObject*> target_stack_;
   std::unordered_map<const DisplayObject*, std::vector<swf::ClipActionRecord>> clip_actions_;
+
+  double mouse_x_{0.0};
+  double mouse_y_{0.0};
+  ButtonObject* pressed_button_{nullptr};
+  EditTextObject* focused_edit_{nullptr};
+  ButtonObject* hovered_button_{nullptr};
+  std::set<int> keys_down_;
+  int last_key_code_{0};
+  /// Listeners registered through Key.addListener().
+  std::vector<Atom> key_listeners_;
   std::unordered_map<const DisplayObject*, bool> init_ran_;
+
+  struct LoadedMovie {
+    std::string identity;
+    MovieDefinition definition;
+  };
+
+  std::vector<std::unique_ptr<LoadedMovie>> loaded_movies_;
+  /// Clips that act as a movie root (loadMovie targets), so `_root` inside the
+  /// loaded movie resolves to the clip instead of the main timeline.
+  std::unordered_map<const DisplayObject*, DisplayObject*> movie_roots_;
+  /// Listeners registered through MovieClipLoader instances.
+  std::unordered_map<const avm2::ScriptObject*, std::vector<Atom>> loader_listeners_;
+  LoaderFn loader_;
+  std::filesystem::path movie_base_;
+
+  struct SharedObjectEntry {
+    std::string name;
+    Atom object{Atom::undefined()};
+    Atom data{Atom::undefined()};
+  };
+
+  std::vector<SharedObjectEntry> shared_objects_;
+  std::string movie_identity_{"anonymous"};
+  std::string shared_object_hash_;
 
   std::vector<Interval> intervals_;
   std::uint32_t next_interval_id_{1};

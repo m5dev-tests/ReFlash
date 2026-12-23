@@ -1,0 +1,110 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <optional>
+#include <string>
+
+#include "host/sdl_host.h"
+
+namespace {
+
+void printUsage(const char* program) {
+  std::printf(
+      "ReFlash — a clean-room SWF player\n"
+      "\n"
+      "usage: %s <movie.swf> [options]\n"
+      "\n"
+      "options:\n"
+      "  --scale N          integer zoom (default 1; 0 fits the window)\n"
+      "  --size WxH         window size in pixels\n"
+      "  --fps N            playback rate override\n"
+      "  --frames N         stop after N frames (0 = run until quit)\n"
+      "  --no-loop          stop at the end of the main timeline\n"
+      "  --paused           start paused\n"
+      "  --no-trace         silence trace() output\n"
+      "  --headless         run with SDL's dummy video driver\n"
+      "\n"
+      "keys: space pause/resume, right step, esc/q quit\n",
+      program);
+}
+
+std::optional<int> parseInt(const char* text) {
+  char* end = nullptr;
+  const long value = std::strtol(text, &end, 10);
+  if (end == text || *end != '\0') {
+    return std::nullopt;
+  }
+  return static_cast<int>(value);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  reflash::host::Options options;
+  bool have_movie = false;
+
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    const auto next = [&](const char* name) -> const char* {
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "%s requires a value\n", name);
+        std::exit(2);
+      }
+      return argv[++i];
+    };
+    if (arg == "--help" || arg == "-h") {
+      printUsage(argv[0]);
+      return 0;
+    }
+    if (arg == "--scale") {
+      options.scale = parseInt(next("--scale")).value_or(1);
+    } else if (arg == "--size") {
+      const std::string size = next("--size");
+      const auto x = size.find('x');
+      if (x == std::string::npos) {
+        std::fprintf(stderr, "--size expects WxH\n");
+        return 2;
+      }
+      options.window_width = parseInt(size.substr(0, x).c_str()).value_or(0);
+      options.window_height = parseInt(size.substr(x + 1).c_str()).value_or(0);
+    } else if (arg == "--fps") {
+      options.frame_rate = std::strtod(next("--fps"), nullptr);
+    } else if (arg == "--frames") {
+      const int frames = parseInt(next("--frames")).value_or(0);
+      options.max_frames = frames > 0 ? static_cast<std::size_t>(frames) : 0;
+    } else if (arg == "--no-loop") {
+      options.loop = false;
+    } else if (arg == "--paused") {
+      options.paused = true;
+    } else if (arg == "--no-trace") {
+      options.trace = false;
+    } else if (arg == "--headless") {
+      options.video_driver = "dummy";
+    } else if (!arg.empty() && arg[0] == '-') {
+      std::fprintf(stderr, "unknown option %s\n", arg.c_str());
+      printUsage(argv[0]);
+      return 2;
+    } else {
+      options.movie = arg;
+      have_movie = true;
+    }
+  }
+
+  if (!have_movie) {
+    printUsage(argv[0]);
+    return 2;
+  }
+  if (!std::filesystem::exists(options.movie)) {
+    std::fprintf(stderr, "reflash: no such file: %s\n", options.movie.string().c_str());
+    return 1;
+  }
+
+  reflash::host::SdlHost host{options};
+  std::string error;
+  if (!host.open(&error)) {
+    std::fprintf(stderr, "reflash: %s\n", error.c_str());
+    return 1;
+  }
+  return host.run();
+}

@@ -142,12 +142,21 @@ class DisplayObject {
 
   DisplayObject* parent() const noexcept { return parent_; }
 
+  /// Dictionary the object's characters come from. Clips loaded with
+  /// loadMovie() draw from their own movie, so rendering resolves shapes and
+  /// text through this instead of the stage's dictionary.
+  const CharacterDictionary* dictionary() const noexcept { return dictionary_; }
+  void setDictionary(const CharacterDictionary* dictionary) noexcept {
+    dictionary_ = dictionary;
+  }
+
   virtual bool isContainer() const noexcept { return false; }
   virtual bool isMovieClip() const noexcept { return false; }
   virtual bool isShape() const noexcept { return false; }
   virtual bool isBitmap() const noexcept { return false; }
   virtual bool isText() const noexcept { return false; }
   virtual bool isButton() const noexcept { return false; }
+  virtual bool isEditText() const noexcept { return false; }
 
   /// Advances this object's own timeline by one frame (containers only).
   virtual void advanceFrame() {}
@@ -171,6 +180,7 @@ class DisplayObject {
   std::uint16_t clip_depth_{0};
   bool fresh_{false};
   DisplayObject* parent_{nullptr};
+  const CharacterDictionary* dictionary_{nullptr};
   std::vector<swf::Filter> filters_;
   std::uint32_t filter_version_{0};
   mutable std::uint16_t filter_cache_key_{0};
@@ -365,6 +375,8 @@ class EditTextObject final : public TextDisplayObject {
   EditTextObject(CharacterId character_id, swf::EditTextDefinition definition,
                  std::uint16_t cache_key = 0);
 
+  bool isEditText() const noexcept override { return true; }
+
   const swf::EditTextDefinition& definition() const noexcept { return definition_; }
   const std::string& text() const noexcept { return text_; }
 
@@ -474,6 +486,20 @@ class MovieClipObject final : public DisplayObjectContainer {
 
   /// Frames of this clip's timeline that have been displayed at least once.
   std::uint16_t loadedFrames() const noexcept { return loaded_frames_; }
+
+  /// Dictionary this clip's timeline resolves characters from.
+  const CharacterDictionary* dictionary() const noexcept { return dictionary_; }
+
+  /// Replaces the clip's timeline with another movie's root timeline
+  /// (loadMovie). The clip keeps its name, depth, transform and parent, so
+  /// `_parent`/`_root`/`play()` keep working; frame 1 is entered immediately,
+  /// which runs the loaded movie's frame-1 scripts.
+  void adoptTimeline(const CharacterDictionary& dictionary,
+                     const std::vector<swf::TimelineFrame>* frames, std::uint16_t total_frames,
+                     const std::vector<std::pair<std::string, std::uint16_t>>* labels);
+
+  /// Drops the timeline and every child (unloadMovie); the clip stays placed.
+  void unloadTimeline();
 
   /// The parsed control operations of `frame` (1-based), or nullptr.
   const swf::TimelineFrame* frameAt(std::uint16_t frame) const;

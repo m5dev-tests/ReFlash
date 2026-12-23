@@ -386,7 +386,9 @@ MovieClipObject::MovieClipObject(const CharacterDictionary& dictionary,
       dictionary_(&dictionary),
       frames_(frames),
       total_frames_(std::max<std::uint16_t>(1, total_frames)),
-      labels_(labels) {}
+      labels_(labels) {
+  setDictionary(&dictionary);
+}
 
 MovieClipObject::MovieClipObject(CharacterId character_id, const CharacterDictionary& dictionary,
                                  const swf::SpriteDefinition& definition)
@@ -394,7 +396,9 @@ MovieClipObject::MovieClipObject(CharacterId character_id, const CharacterDictio
       dictionary_(&dictionary),
       frames_(&definition.frames),
       total_frames_(std::max<std::uint16_t>(1, definition.frame_count)),
-      labels_(&definition.frame_labels) {}
+      labels_(&definition.frame_labels) {
+  setDictionary(&dictionary);
+}
 
 std::optional<std::uint16_t> MovieClipObject::frameForLabel(std::string_view label) const {
   if (labels_ == nullptr) {
@@ -511,6 +515,37 @@ void MovieClipObject::advanceFrame() {
 
 void MovieClipObject::rebuild() {
   seekTo(current_frame_ == 0 ? std::uint16_t{1} : current_frame_, playing_);
+}
+
+void MovieClipObject::adoptTimeline(const CharacterDictionary& dictionary,
+                                    const std::vector<swf::TimelineFrame>* frames,
+                                    std::uint16_t total_frames,
+                                    const std::vector<std::pair<std::string, std::uint16_t>>* labels) {
+  removeAllChildren();
+  frame_listeners_.clear();
+  dictionary_ = &dictionary;
+  frames_ = frames;
+  total_frames_ = std::max<std::uint16_t>(1, total_frames);
+  labels_ = labels;
+  current_frame_ = 0;
+  loaded_frames_ = 1;
+  playing_ = true;
+  setDictionary(&dictionary);
+  // Entering frame 1 applies its display list and runs its scripts, which is
+  // what "the loaded movie is initialised" means to onLoadInit listeners.
+  enterFrame(1);
+  clearFreshFlags();
+}
+
+void MovieClipObject::unloadTimeline() {
+  removeAllChildren();
+  frame_listeners_.clear();
+  frames_ = nullptr;
+  total_frames_ = 1;
+  labels_ = nullptr;
+  current_frame_ = 1;
+  loaded_frames_ = 1;
+  playing_ = false;
 }
 
 void MovieClipObject::seekTo(std::uint16_t frame, bool play_after) {
@@ -844,6 +879,7 @@ std::unique_ptr<DisplayObject> MovieClipObject::createObject(
   }
 
   created->setDepth(place.depth);
+  created->setDictionary(dictionary_);
   applyPlaceFields(*created, place);
   if (hook_ != nullptr && *hook_) {
     (*hook_)(*created, place);
@@ -1269,9 +1305,12 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
     return;
   }
 
+  const CharacterDictionary& characters_for_object =
+      object.dictionary() != nullptr ? *object.dictionary() : characters;
+
   if (object.isShape()) {
     const auto& shape_object = static_cast<const ShapeObject&>(object);
-    const RasterResult* raster = shape_object.raster(scale, &characters);
+    const RasterResult* raster = shape_object.raster(scale, &characters_for_object);
     if (raster == nullptr || raster->surface.empty()) {
       return;
     }
@@ -1326,7 +1365,7 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
 
   if (object.isText()) {
     const auto& text_object = static_cast<const TextDisplayObject&>(object);
-    const TextRenderResult* rendered = text_object.textRender(scale, characters);
+    const TextRenderResult* rendered = text_object.textRender(scale, characters_for_object);
     if (rendered == nullptr || rendered->surface.empty()) {
       return;
     }

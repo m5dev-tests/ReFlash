@@ -19,6 +19,22 @@ find_package(JPEG REQUIRED)
 find_package(PNG REQUIRED)
 find_package(Freetype QUIET)
 
+# SDL2 for the interactive player. Debian/Ubuntu ship an sdl2-config script but
+# no CMake package config, and pkg-config is not guaranteed, so probe the usual
+# locations directly.
+option(REFLASH_BUILD_PLAYER "Build the interactive SDL2 player (reflash)" ON)
+if(REFLASH_BUILD_PLAYER)
+  find_path(SDL2_INCLUDE_DIR SDL.h
+    PATH_SUFFIXES SDL2 include/SDL2
+    PATHS /usr/include /usr/local/include)
+  find_library(SDL2_LIBRARY NAMES SDL2 libSDL2
+    PATHS /usr/lib /usr/local/lib /usr/lib/x86_64-linux-gnu)
+  if(NOT SDL2_INCLUDE_DIR OR NOT SDL2_LIBRARY)
+    message(STATUS "SDL2 not found: the reflash player will not be built")
+    set(REFLASH_BUILD_PLAYER OFF)
+  endif()
+endif()
+
 add_library(reflash_warnings INTERFACE)
 if(MSVC)
   target_compile_options(reflash_warnings INTERFACE /W4 /permissive-)
@@ -30,6 +46,7 @@ add_library(reflash_core STATIC
   src/core/player.cpp
   src/avm/avm1/action.cpp
   src/avm/avm1/clip.cpp
+  src/avm/avm1/shared_object.cpp
   src/swf/stream.cpp
   src/swf/tags.cpp
   src/swf/reader.cpp
@@ -88,7 +105,25 @@ target_link_libraries(swfdump PRIVATE reflash_core reflash_warnings)
 add_executable(swfrender tools/swfrender.cpp)
 target_link_libraries(swfrender PRIVATE reflash_core reflash_warnings)
 
+if(REFLASH_BUILD_PLAYER)
+  add_library(reflash_host STATIC src/host/sdl_host.cpp)
+  target_include_directories(reflash_host
+    PUBLIC ${SDL2_INCLUDE_DIR}
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(reflash_host PUBLIC reflash_core PRIVATE ${SDL2_LIBRARY} reflash_warnings)
+
+  add_executable(reflash tools/reflash_main.cpp)
+  target_link_libraries(reflash PRIVATE reflash_host reflash_core reflash_warnings)
+endif()
+
 enable_testing()
+
+if(REFLASH_BUILD_PLAYER)
+  add_executable(test_host tests/test_host.cpp)
+  target_link_libraries(test_host PRIVATE reflash_host reflash_core reflash_warnings)
+  add_test(NAME host COMMAND test_host)
+  set_tests_properties(host PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
+endif()
 
 add_executable(test_sanity tests/test_sanity.cpp)
 target_link_libraries(test_sanity PRIVATE reflash_core reflash_warnings)
@@ -125,6 +160,18 @@ add_test(NAME text COMMAND test_text)
 add_executable(test_filters tests/test_filters.cpp)
 target_link_libraries(test_filters PRIVATE reflash_core reflash_warnings)
 add_test(NAME filters COMMAND test_filters)
+
+add_executable(test_input tests/test_input.cpp)
+target_link_libraries(test_input PRIVATE reflash_core reflash_warnings)
+add_test(NAME input COMMAND test_input)
+
+add_executable(test_load_movie tests/test_load_movie.cpp)
+target_link_libraries(test_load_movie PRIVATE reflash_core reflash_warnings)
+add_test(NAME load_movie COMMAND test_load_movie)
+
+add_executable(test_shared_object tests/test_shared_object.cpp)
+target_link_libraries(test_shared_object PRIVATE reflash_core reflash_warnings)
+add_test(NAME shared_object COMMAND test_shared_object)
 
 add_executable(test_avm1 tests/test_avm1.cpp)
 target_link_libraries(test_avm1 PRIVATE reflash_core reflash_warnings)
