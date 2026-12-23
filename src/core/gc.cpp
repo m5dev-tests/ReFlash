@@ -85,6 +85,12 @@ Atom Atom::makeDouble(double value) {
 }
 
 double Atom::asDouble() const {
+  if (isInt()) {
+    return static_cast<double>(asInt());
+  }
+  if (!isDouble()) {
+    return toNumber();
+  }
   const auto* box = static_cast<const DoubleBox*>(asObject());
   return box != nullptr ? box->value : 0.0;
 }

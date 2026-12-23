@@ -7,31 +7,16 @@
 #include <utility>
 #include <vector>
 
+#include "swf/action_types.h"
+#include "swf/filter.h"
+#include "swf/cxform.h"
 #include "swf/shape.h"
 #include "swf/tags.h"
 #include "swf/types.h"
 
 namespace swf {
 
-/// CXFORM / CXFORMWITHALPHA resolved into unitless factors.
-///
-/// Multiply terms are 8.8 fixed point (256 == 1.0) and add terms are signed
-/// colour steps (0..255 scale), matching the record's own arithmetic.
-struct Cxform {
-  bool has_multiply{false};
-  bool has_add{false};
-  bool has_alpha{false};
-  float mul_r{1.0f};
-  float mul_g{1.0f};
-  float mul_b{1.0f};
-  float mul_a{1.0f};
-  float add_r{0.0f};
-  float add_g{0.0f};
-  float add_b{0.0f};
-  float add_a{0.0f};
 
-  friend bool operator==(const Cxform&, const Cxform&) = default;
-};
 
 /// A parsed PlaceObject (tag 4), PlaceObject2 (26) or PlaceObject3 (70).
 ///
@@ -67,6 +52,10 @@ struct PlaceObjectTag {
   bool cache_as_bitmap{false};
   bool visible{true};
   Rgba background_color{};
+  /// Parsed PlaceObject3 FILTERLIST, in application order (first applied first).
+  std::vector<Filter> filters;
+  /// CLIPACTIONS: per-instance event handlers (onLoad, onEnterFrame, ...).
+  std::vector<ClipActionRecord> clip_actions;
 };
 
 /// RemoveObject (tag 5) carries a character id, RemoveObject2 (28) does not.
@@ -87,8 +76,10 @@ struct ControlOp {
 /// The control operations that belong to one frame, in tag order.
 struct TimelineFrame {
   std::vector<ControlOp> ops;
+  /// DoAction blocks attached to this frame, run after the ops are applied.
+  std::vector<ActionCode> actions;
 
-  bool empty() const noexcept { return ops.empty(); }
+  bool empty() const noexcept { return ops.empty() && actions.empty(); }
 };
 
 struct FrameLabelTag {
@@ -103,6 +94,8 @@ struct SpriteDefinition {
   std::vector<TimelineFrame> frames;
   /// Label to 1-based frame number.
   std::vector<std::pair<std::string, std::uint16_t>> frame_labels;
+  /// DoInitAction blocks, run once when the sprite is first placed.
+  std::vector<ActionCode> init_actions;
 };
 
 struct ExportAsset {
@@ -127,6 +120,12 @@ std::optional<PlaceObjectTag> parsePlaceObject(TagCode code, std::span<const std
 std::optional<RemoveObjectTag> parseRemoveObject(TagCode code,
                                                  std::span<const std::uint8_t> payload,
                                                  Diagnostic* diagnostic = nullptr);
+
+/// Parses a PlaceObject3 FILTERLIST: a count byte followed by that many FILTER
+/// records. Nullopt when the list is truncated or a filter id is unknown.
+std::optional<std::vector<Filter>> parseFilterList(std::span<const std::uint8_t> payload,
+                                                   std::size_t& consumed,
+                                                   Diagnostic* diagnostic = nullptr);
 
 /// Parses a DefineSprite payload, walking its nested control tags.
 std::optional<SpriteDefinition> parseDefineSprite(std::span<const std::uint8_t> payload,

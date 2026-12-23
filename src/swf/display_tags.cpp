@@ -1,6 +1,9 @@
 #include "swf/display_tags.h"
 
+#include "swf/action_tags.h"
+
 #include <algorithm>
+#include <cstring>
 #include <string>
 
 #include "swf/stream.h"
@@ -251,11 +254,16 @@ std::optional<PlaceObjectTag> parsePlaceObjectV2Or3(TagCode code,
     out.clip_depth = *clip;
   }
   if (out.has_filter_list) {
-    // FILTERLIST is not modelled yet (Milestone 8, bitmap filters); skip it by
-    // stopping here rather than mis-parsing the trailing fields.
-    fail(diagnostic,
-         "PlaceObject3: filter lists are not supported yet", reader.position());
-    return std::nullopt;
+    std::size_t consumed = 0;
+    auto filters = parseFilterList(reader.rest(), consumed, diagnostic);
+    if (!filters) {
+      return std::nullopt;
+    }
+    out.filters = std::move(*filters);
+    if (!reader.skip(consumed)) {
+      fail(diagnostic, "PlaceObject3: filter list overruns the tag", reader.position());
+      return std::nullopt;
+    }
   }
   if (out.has_blend_mode) {
     const auto blend = reader.u8();
@@ -292,16 +300,249 @@ std::optional<PlaceObjectTag> parsePlaceObjectV2Or3(TagCode code,
     }
     out.background_color = Rgba{*r, *g, *b, *a};
   }
-  // has_clip_actions is recorded as a flag only; SWF 5 event handlers are
-  // ActionScript 1/2 data that later milestones interpret.
+  if (out.has_clip_actions) {
+    std::size_t consumed = 0;
+    auto actions = parseClipActions(reader.rest(), consumed, diagnostic);
+    if (!actions) {
+      return std::nullopt;
+    }
+    out.clip_actions = std::move(*actions);
+    if (!reader.skip(consumed)) {
+      fail(diagnostic, "PlaceObject: clip actions overrun the tag", reader.position());
+      return std::nullopt;
+    }
+  }
   return out;
 }
 
+/// Reads one FLOAT (IEEE-754 single) from `reader`.
+std::optional<float> readFloat(ByteReader& reader) {
+  const auto bits = reader.u32();
+  if (!bits) {
+    return std::nullopt;
+  }
+  const std::uint32_t raw = *bits;
+  float value = 0.0f;
+  static_assert(sizeof(value) == sizeof(raw), "float must be 32 bits");
+  std::memcpy(&value, &raw, sizeof(value));
+  return value;
+}
+
+/// Reads one FILTER record (the filter id byte and its payload).
+std::optional<Filter> readFilter(ByteReader& reader, Diagnostic* diagnostic) {
+  const auto id = reader.u8();
+  if (!id) {
+    fail(diagnostic, "FILTERLIST: truncated filter id", reader.position());
+    return std::nullopt;
+  }
+  Filter filter;
+  filter.kind = static_cast<FilterKind>(*id);
+
+  const auto readColor = [&reader]() -> std::optional<Rgba> {
+    const auto r = reader.u8();
+    const auto g = reader.u8();
+    const auto b = reader.u8();
+    const auto a = reader.u8();
+    if (!r || !g || !b || !a) {
+      return std::nullopt;
+    }
+    return Rgba{*r, *g, *b, *a};
+  };
+  // The low five bits of every filter flag byte hold the pass count.
+  const auto applyPasses = [&filter](std::uint8_t flags) {
+    const std::uint8_t passes = static_cast<std::uint8_t>(flags & 0x1Fu);
+    filter.passes = passes == 0 ? std::uint8_t{1} : passes;
+  };
+
+  switch (filter.kind) {
+    case FilterKind::DropShadow:
+    case FilterKind::Glow: {
+      const auto color = readColor();
+      const auto blur_x = reader.fixed16();
+      const auto blur_y = reader.fixed16();
+      if (!color || !blur_x || !blur_y) {
+        fail(diagnostic, "FILTERLIST: truncated shadow/glow filter", reader.position());
+        return std::nullopt;
+      }
+      filter.color = *color;
+      filter.blur_x = *blur_x;
+      filter.blur_y = *blur_y;
+      if (filter.kind == FilterKind::DropShadow) {
+        const auto angle = reader.fixed16();
+        const auto distance = reader.fixed16();
+        if (!angle || !distance) {
+          fail(diagnostic, "FILTERLIST: truncated drop shadow offset", reader.position());
+          return std::nullopt;
+        }
+        filter.angle = *angle;
+        filter.distance = *distance;
+      }
+      const auto strength = reader.fixed8();
+      const auto flags = reader.u8();
+      if (!strength || !flags) {
+        fail(diagnostic, "FILTERLIST: truncated shadow/glow tail", reader.position());
+        return std::nullopt;
+      }
+      filter.strength = *strength;
+      filter.inner = (*flags & 0x80u) != 0;
+      filter.knockout = (*flags & 0x40u) != 0;
+      filter.composite_source = (*flags & 0x20u) != 0;
+      applyPasses(*flags);
+      return filter;
+    }
+    case FilterKind::Blur: {
+      const auto blur_x = reader.fixed16();
+      const auto blur_y = reader.fixed16();
+      const auto flags = reader.u8();
+      if (!blur_x || !blur_y || !flags) {
+        fail(diagnostic, "FILTERLIST: truncated blur filter", reader.position());
+        return std::nullopt;
+      }
+      filter.blur_x = *blur_x;
+      filter.blur_y = *blur_y;
+      applyPasses(*flags);
+      return filter;
+    }
+    case FilterKind::Bevel: {
+      const auto shadow = readColor();
+      const auto highlight = readColor();
+      const auto blur_x = reader.fixed16();
+      const auto blur_y = reader.fixed16();
+      const auto angle = reader.fixed16();
+      const auto distance = reader.fixed16();
+      const auto strength = reader.fixed8();
+      const auto flags = reader.u8();
+      if (!shadow || !highlight || !blur_x || !blur_y || !angle || !distance || !strength ||
+          !flags) {
+        fail(diagnostic, "FILTERLIST: truncated bevel filter", reader.position());
+        return std::nullopt;
+      }
+      filter.color = *shadow;
+      filter.highlight_color = *highlight;
+      filter.blur_x = *blur_x;
+      filter.blur_y = *blur_y;
+      filter.angle = *angle;
+      filter.distance = *distance;
+      filter.strength = *strength;
+      filter.inner = (*flags & 0x80u) != 0;
+      filter.knockout = (*flags & 0x40u) != 0;
+      filter.composite_source = (*flags & 0x20u) != 0;
+      filter.on_top = (*flags & 0x10u) != 0;
+      applyPasses(*flags);
+      return filter;
+    }
+    case FilterKind::GradientGlow:
+    case FilterKind::GradientBevel: {
+      const auto count = reader.u8();
+      if (!count) {
+        fail(diagnostic, "FILTERLIST: truncated gradient filter", reader.position());
+        return std::nullopt;
+      }
+      for (std::uint8_t i = 0; i < *count; ++i) {
+        const auto color = readColor();
+        const auto ratio = reader.u8();
+        if (!color || !ratio) {
+          fail(diagnostic, "FILTERLIST: truncated gradient record", reader.position());
+          return std::nullopt;
+        }
+        filter.gradient.push_back(FilterGradientRecord{*color, *ratio});
+      }
+      const auto blur_x = reader.fixed16();
+      const auto blur_y = reader.fixed16();
+      const auto angle = reader.fixed16();
+      const auto distance = reader.fixed16();
+      const auto strength = reader.fixed8();
+      const auto flags = reader.u8();
+      if (!blur_x || !blur_y || !angle || !distance || !strength || !flags) {
+        fail(diagnostic, "FILTERLIST: truncated gradient filter tail", reader.position());
+        return std::nullopt;
+      }
+      filter.blur_x = *blur_x;
+      filter.blur_y = *blur_y;
+      filter.angle = *angle;
+      filter.distance = *distance;
+      filter.strength = *strength;
+      filter.inner = (*flags & 0x80u) != 0;
+      filter.knockout = (*flags & 0x40u) != 0;
+      filter.composite_source = (*flags & 0x20u) != 0;
+      if (filter.kind == FilterKind::GradientBevel) {
+        filter.on_top = (*flags & 0x10u) != 0;
+      }
+      applyPasses(*flags);
+      return filter;
+    }
+    case FilterKind::Convolution: {
+      const auto matrix_x = reader.u8();
+      const auto matrix_y = reader.u8();
+      const auto divisor = readFloat(reader);
+      const auto bias = readFloat(reader);
+      const auto flags = reader.u8();
+      if (!matrix_x || !matrix_y || !divisor || !bias || !flags) {
+        fail(diagnostic, "FILTERLIST: truncated convolution header", reader.position());
+        return std::nullopt;
+      }
+      filter.matrix_x = *matrix_x;
+      filter.matrix_y = *matrix_y;
+      filter.divisor = *divisor;
+      filter.bias = *bias;
+      // Flag bits 0 and 1: PreserveAlpha then Clamp (reserved bits above).
+      filter.preserve_alpha = (*flags & 0x01u) != 0;
+      filter.clamp_mode = (*flags & 0x02u) != 0;
+      const auto entries = static_cast<std::size_t>(*matrix_x) * *matrix_y;
+      filter.kernel.reserve(std::min<std::size_t>(entries, 256));
+      for (std::size_t i = 0; i < entries; ++i) {
+        const auto value = readFloat(reader);
+        if (!value) {
+          fail(diagnostic, "FILTERLIST: truncated convolution kernel", reader.position());
+          return std::nullopt;
+        }
+        filter.kernel.push_back(*value);
+      }
+      return filter;
+    }
+    case FilterKind::ColorMatrix: {
+      for (std::size_t i = 0; i < filter.color_matrix.size(); ++i) {
+        const auto value = readFloat(reader);
+        if (!value) {
+          fail(diagnostic, "FILTERLIST: truncated colour matrix", reader.position());
+          return std::nullopt;
+        }
+        filter.color_matrix[i] = *value;
+      }
+      return filter;
+    }
+  }
+  fail(diagnostic, "FILTERLIST: unknown filter id", reader.position());
+  return std::nullopt;
+}
+
+std::optional<std::vector<Filter>> parseFilterListImpl(std::span<const std::uint8_t> payload,
+                                                       std::size_t& consumed,
+                                                       Diagnostic* diagnostic) {
+  ByteReader reader{payload};
+  const auto count = reader.u8();
+  if (!count) {
+    fail(diagnostic, "FILTERLIST: missing count", 0);
+    return std::nullopt;
+  }
+  std::vector<Filter> filters;
+  filters.reserve(std::min<std::size_t>(*count, 8));
+  for (std::uint8_t i = 0; i < *count; ++i) {
+    auto filter = readFilter(reader, diagnostic);
+    if (!filter) {
+      return std::nullopt;
+    }
+    filters.push_back(std::move(*filter));
+  }
+  consumed = reader.position();
+  return filters;
+}
+
 /// Groups a sprite's control tags into frames.
-std::optional<std::vector<TimelineFrame>> groupFrames(std::span<const std::uint8_t> tag_stream,
-                                                      std::vector<std::pair<std::string,
-                                                                            std::uint16_t>>* labels,
-                                                      Diagnostic* diagnostic) {
+std::optional<std::vector<TimelineFrame>> groupFrames(
+    std::span<const std::uint8_t> tag_stream,
+    std::vector<std::pair<std::string, std::uint16_t>>* labels, Diagnostic* diagnostic,
+    std::vector<ActionCode>* init_actions = nullptr) {
   std::vector<TimelineFrame> frames;
   TimelineFrame current;
   TagWalker walker{tag_stream};
@@ -317,9 +558,11 @@ std::optional<std::vector<TimelineFrame>> groupFrames(std::span<const std::uint8
       case TagCode::PlaceObject:
       case TagCode::PlaceObject2:
       case TagCode::PlaceObject3: {
+        // Each tag carries its own length, so one unreadable control record is
+        // skipped in place instead of discarding the whole sprite.
         auto place = parsePlaceObject(tag->code, payload, diagnostic);
         if (!place) {
-          return std::nullopt;
+          break;
         }
         ControlOp op;
         op.kind = ControlOpKind::Place;
@@ -331,7 +574,7 @@ std::optional<std::vector<TimelineFrame>> groupFrames(std::span<const std::uint8
       case TagCode::RemoveObject2: {
         auto remove = parseRemoveObject(tag->code, payload, diagnostic);
         if (!remove) {
-          return std::nullopt;
+          break;
         }
         ControlOp op;
         op.kind = ControlOpKind::Remove;
@@ -339,10 +582,21 @@ std::optional<std::vector<TimelineFrame>> groupFrames(std::span<const std::uint8
         current.ops.push_back(std::move(op));
         break;
       }
+      case TagCode::DoAction: {
+        current.actions.emplace_back(payload.begin(), payload.end());
+        break;
+      }
+      case TagCode::DoInitAction: {
+        // The payload is a UI16 character id followed by the action block.
+        if (init_actions != nullptr && payload.size() > 2) {
+          init_actions->emplace_back(payload.begin() + 2, payload.end());
+        }
+        break;
+      }
       case TagCode::FrameLabel: {
         auto label = parseFrameLabel(payload, diagnostic);
         if (!label) {
-          return std::nullopt;
+          break;
         }
         if (labels != nullptr) {
           labels->emplace_back(label->name,
@@ -370,6 +624,12 @@ std::optional<std::vector<TimelineFrame>> groupFrames(std::span<const std::uint8
 }
 
 }  // namespace
+
+std::optional<std::vector<Filter>> parseFilterList(std::span<const std::uint8_t> payload,
+                                                   std::size_t& consumed,
+                                                   Diagnostic* diagnostic) {
+  return parseFilterListImpl(payload, consumed, diagnostic);
+}
 
 bool isControlTag(TagCode code) noexcept {
   switch (code) {
@@ -447,7 +707,7 @@ std::optional<SpriteDefinition> parseDefineSprite(std::span<const std::uint8_t> 
   out.sprite_id = *id;
   out.frame_count = *frames;
 
-  auto parsed = groupFrames(reader.rest(), &out.frame_labels, diagnostic);
+  auto parsed = groupFrames(reader.rest(), &out.frame_labels, diagnostic, &out.init_actions);
   if (!parsed) {
     return std::nullopt;
   }

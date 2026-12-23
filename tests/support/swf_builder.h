@@ -4,8 +4,10 @@
 // tag framing and a handful of display-list tag builders.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <string>
@@ -13,6 +15,7 @@
 #include <vector>
 
 #include "swf/display_tags.h"
+#include "swf/filter.h"
 #include "swf/shape.h"
 #include "swf/tags.h"
 #include "swf/types.h"
@@ -315,7 +318,124 @@ struct PlaceSpec {
   std::optional<std::uint16_t> clip_depth;
   std::optional<std::uint8_t> blend_mode;
   std::optional<bool> visible;
+  /// Raw FILTERLIST bytes (count byte + records), for PlaceObject3.
+  std::optional<std::vector<std::uint8_t>> filter_list = std::nullopt;
+  /// Optional CLIPACTIONRECORD block (flags byte + records + trailing zero).
+  std::optional<std::vector<std::uint8_t>> clip_actions = std::nullopt;
 };
+
+// --- FILTERLIST builders ---------------------------------------------------
+
+inline void appendFixed16(BitWriter& writer, float value) {
+  writer.u32(static_cast<std::uint32_t>(BitWriter::fixed16(value)));
+}
+
+inline void appendFixed8(BitWriter& writer, std::uint16_t value) {
+  writer.u16(value);
+}
+
+/// One DropShadowFilter record (23 bytes) with the given colour and offsets.
+inline std::vector<std::uint8_t> filterDropShadow(swf::Rgba color, float blur_x, float blur_y,
+                                                  float angle, float distance, float strength,
+                                                  std::uint8_t passes = 1, bool inner = false,
+                                                  bool knockout = false) {
+  std::vector<std::uint8_t> out{static_cast<std::uint8_t>(swf::FilterKind::DropShadow)};
+  BitWriter writer;
+  writer.rgba(color);
+  appendFixed16(writer, blur_x);
+  appendFixed16(writer, blur_y);
+  appendFixed16(writer, angle);
+  appendFixed16(writer, distance);
+  appendFixed8(writer, static_cast<std::uint16_t>(BitWriter::fixed8(strength)));
+  std::uint8_t flags = static_cast<std::uint8_t>(passes & 0x1Fu);
+  if (inner) {
+    flags |= 0x80u;
+  }
+  if (knockout) {
+    flags |= 0x40u;
+  }
+  writer.u8(flags);
+  out.insert(out.end(), writer.data().begin(), writer.data().end());
+  return out;
+}
+
+/// One BlurFilter record (9 bytes).
+inline std::vector<std::uint8_t> filterBlur(float blur_x, float blur_y,
+                                            std::uint8_t passes = 1) {
+  std::vector<std::uint8_t> out{static_cast<std::uint8_t>(swf::FilterKind::Blur)};
+  BitWriter writer;
+  appendFixed16(writer, blur_x);
+  appendFixed16(writer, blur_y);
+  writer.u8(static_cast<std::uint8_t>(passes & 0x1Fu));
+  out.insert(out.end(), writer.data().begin(), writer.data().end());
+  return out;
+}
+
+/// One GlowFilter record (15 bytes).
+inline std::vector<std::uint8_t> filterGlow(swf::Rgba color, float blur_x, float blur_y,
+                                            float strength, std::uint8_t passes = 1,
+                                            bool inner = false) {
+  std::vector<std::uint8_t> out{static_cast<std::uint8_t>(swf::FilterKind::Glow)};
+  BitWriter writer;
+  writer.rgba(color);
+  appendFixed16(writer, blur_x);
+  appendFixed16(writer, blur_y);
+  appendFixed8(writer, static_cast<std::uint16_t>(BitWriter::fixed8(strength)));
+  writer.u8(static_cast<std::uint8_t>((passes & 0x1Fu) | (inner ? 0x80u : 0u)));
+  out.insert(out.end(), writer.data().begin(), writer.data().end());
+  return out;
+}
+
+/// One ColorMatrixFilter record (80 bytes: 20 IEEE floats).
+inline std::vector<std::uint8_t> filterColorMatrix(const std::array<float, 20>& matrix) {
+  std::vector<std::uint8_t> out{static_cast<std::uint8_t>(swf::FilterKind::ColorMatrix)};
+  for (const float value : matrix) {
+    std::uint32_t bits = 0;
+    static_assert(sizeof(bits) == sizeof(value));
+    std::memcpy(&bits, &value, sizeof(bits));
+    out.push_back(static_cast<std::uint8_t>(bits & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((bits >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((bits >> 16) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((bits >> 24) & 0xFFu));
+  }
+  return out;
+}
+
+/// One ConvolutionFilter record with a matrixX*matrixY kernel.
+inline std::vector<std::uint8_t> filterConvolution(std::uint8_t matrix_x, std::uint8_t matrix_y,
+                                                   float divisor, float bias,
+                                                   const std::vector<float>& kernel,
+                                                   bool preserve_alpha = true,
+                                                   bool clamp = false) {
+  std::vector<std::uint8_t> out{static_cast<std::uint8_t>(swf::FilterKind::Convolution)};
+  out.push_back(matrix_x);
+  out.push_back(matrix_y);
+  const auto append_float = [&out](float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    out.push_back(static_cast<std::uint8_t>(bits & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((bits >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((bits >> 16) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((bits >> 24) & 0xFFu));
+  };
+  append_float(divisor);
+  append_float(bias);
+  out.push_back(static_cast<std::uint8_t>((preserve_alpha ? 0x01u : 0u) | (clamp ? 0x02u : 0u)));
+  for (const float value : kernel) {
+    append_float(value);
+  }
+  return out;
+}
+
+/// A FILTERLIST: count byte followed by the given records.
+inline std::vector<std::uint8_t> filterList(const std::vector<std::vector<std::uint8_t>>& filters) {
+  std::vector<std::uint8_t> out;
+  out.push_back(static_cast<std::uint8_t>(filters.size()));
+  for (const auto& filter : filters) {
+    out.insert(out.end(), filter.begin(), filter.end());
+  }
+  return out;
+}
 
 inline std::vector<std::uint8_t> tagPlaceObject2(const PlaceSpec& spec) {
   BitWriter writer;
@@ -339,6 +459,9 @@ inline std::vector<std::uint8_t> tagPlaceObject2(const PlaceSpec& spec) {
   if (spec.clip_depth) {
     flags |= 0x40;
   }
+  if (spec.clip_actions) {
+    flags |= 0x80;
+  }
   writer.u8(flags);
   writer.u16(spec.depth);
   if (has_character) {
@@ -359,6 +482,9 @@ inline std::vector<std::uint8_t> tagPlaceObject2(const PlaceSpec& spec) {
   }
   if (spec.clip_depth) {
     writer.u16(*spec.clip_depth);
+  }
+  if (spec.clip_actions) {
+    writer.append(*spec.clip_actions);
   }
   std::vector<std::uint8_t> tags;
   appendTag(tags, swf::TagCode::PlaceObject2, writer.data());
@@ -394,6 +520,9 @@ inline std::vector<std::uint8_t> tagPlaceObject3(const PlaceSpec& spec) {
   if (spec.blend_mode) {
     flags2 |= 0x02;
   }
+  if (spec.filter_list) {
+    flags2 |= 0x01;
+  }
   writer.u8(flags1);
   writer.u8(flags2);
   writer.u16(spec.depth);
@@ -416,11 +545,17 @@ inline std::vector<std::uint8_t> tagPlaceObject3(const PlaceSpec& spec) {
   if (spec.clip_depth) {
     writer.u16(*spec.clip_depth);
   }
+  if (spec.filter_list) {
+    writer.append(*spec.filter_list);
+  }
   if (spec.blend_mode) {
     writer.u8(*spec.blend_mode);
   }
   if (spec.visible) {
     writer.u8(*spec.visible ? 1 : 0);
+  }
+  if (spec.clip_actions) {
+    writer.append(*spec.clip_actions);
   }
   std::vector<std::uint8_t> tags;
   appendTag(tags, swf::TagCode::PlaceObject3, writer.data());
@@ -519,6 +654,230 @@ inline std::vector<std::uint8_t> tagDoAbc2(std::string_view name,
   std::vector<std::uint8_t> tags;
   appendTag(tags, swf::TagCode::DoABC2, writer.data());
   return tags;
+}
+
+// --- AVM1 action builders --------------------------------------------------
+
+/// One action with no operand field (opcode only).
+inline std::vector<std::uint8_t> actionSimple(std::uint8_t opcode) {
+  return {opcode};
+}
+
+/// One action with a UI16 payload length.
+inline std::vector<std::uint8_t> actionWithPayload(std::uint8_t opcode,
+                                                   const std::vector<std::uint8_t>& payload) {
+  std::vector<std::uint8_t> out{opcode};
+  out.push_back(static_cast<std::uint8_t>(payload.size() & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>((payload.size() >> 8) & 0xFFu));
+  out.insert(out.end(), payload.begin(), payload.end());
+  return out;
+}
+
+/// ActionPush with the given values; strings are type 0, ints type 7.
+inline std::vector<std::uint8_t> actionPushStrings(const std::vector<std::string>& values) {
+  std::vector<std::uint8_t> payload;
+  for (const auto& value : values) {
+    payload.push_back(0);  // string
+    payload.insert(payload.end(), value.begin(), value.end());
+    payload.push_back(0);
+  }
+  return actionWithPayload(0x96, payload);
+}
+
+inline std::vector<std::uint8_t> actionPushInts(const std::vector<std::int32_t>& values) {
+  std::vector<std::uint8_t> payload;
+  for (const auto value : values) {
+    payload.push_back(7);  // integer
+    const auto bits = static_cast<std::uint32_t>(value);
+    payload.push_back(static_cast<std::uint8_t>(bits & 0xFFu));
+    payload.push_back(static_cast<std::uint8_t>((bits >> 8) & 0xFFu));
+    payload.push_back(static_cast<std::uint8_t>((bits >> 16) & 0xFFu));
+    payload.push_back(static_cast<std::uint8_t>((bits >> 24) & 0xFFu));
+  }
+  return actionWithPayload(0x96, payload);
+}
+
+inline std::vector<std::uint8_t> actionPushNull() {
+  return actionWithPayload(0x96, {2});
+}
+
+inline std::vector<std::uint8_t> actionPushUndefined() {
+  return actionWithPayload(0x96, {3});
+}
+
+inline std::vector<std::uint8_t> actionPushBool(bool value) {
+  return actionWithPayload(0x96, {5, static_cast<std::uint8_t>(value ? 1 : 0)});
+}
+
+/// ActionInitArray (0x42): UI32 element count follows the opcode.
+inline std::vector<std::uint8_t> actionInitArray(std::uint32_t count) {
+  return {0x42, static_cast<std::uint8_t>(count & 0xFFu),
+          static_cast<std::uint8_t>((count >> 8) & 0xFFu),
+          static_cast<std::uint8_t>((count >> 16) & 0xFFu),
+          static_cast<std::uint8_t>((count >> 24) & 0xFFu)};
+}
+
+/// ActionInitObject (0x43): UI32 property count follows the opcode.
+inline std::vector<std::uint8_t> actionInitObject(std::uint32_t count) {
+  return {0x43, static_cast<std::uint8_t>(count & 0xFFu),
+          static_cast<std::uint8_t>((count >> 8) & 0xFFu),
+          static_cast<std::uint8_t>((count >> 16) & 0xFFu),
+          static_cast<std::uint8_t>((count >> 24) & 0xFFu)};
+}
+
+/// ActionGotoFrame (0x81): 0-based frame index.
+inline std::vector<std::uint8_t> actionGotoFrame(std::uint16_t frame) {
+  return {0x81, static_cast<std::uint8_t>(frame & 0xFFu),
+          static_cast<std::uint8_t>((frame >> 8) & 0xFFu)};
+}
+
+/// ActionGotoFrame2 (0x9F) with the frame taken from the stack.
+inline std::vector<std::uint8_t> actionGotoFrame2(bool play) {
+  return {0x9F, static_cast<std::uint8_t>(play ? 0x02 : 0x00)};
+}
+
+/// ActionJump / ActionIf (0x99 / 0x9D) with a signed 16-bit offset.
+/// Like every action at or above 0x80 it carries a UI16 payload length.
+inline std::vector<std::uint8_t> actionBranch(std::uint8_t opcode, std::int16_t offset) {
+  const auto raw = static_cast<std::uint16_t>(offset);
+  return {opcode, 2, 0, static_cast<std::uint8_t>(raw & 0xFFu),
+          static_cast<std::uint8_t>((raw >> 8) & 0xFFu)};
+}
+
+/// ActionDefineFunction (0x9B). The function body sits after the action, not
+/// inside its length field, exactly as Flash emits it.
+inline std::vector<std::uint8_t> actionDefineFunction(const std::string& name,
+                                                      const std::vector<std::string>& params,
+                                                      const std::vector<std::uint8_t>& body) {
+  std::vector<std::uint8_t> header{name.begin(), name.end()};
+  header.push_back(0);
+  header.push_back(static_cast<std::uint8_t>(params.size() & 0xFFu));
+  header.push_back(static_cast<std::uint8_t>((params.size() >> 8) & 0xFFu));
+  for (const auto& param : params) {
+    header.insert(header.end(), param.begin(), param.end());
+    header.push_back(0);
+  }
+  header.push_back(static_cast<std::uint8_t>(body.size() & 0xFFu));
+  header.push_back(static_cast<std::uint8_t>((body.size() >> 8) & 0xFFu));
+  auto out = actionWithPayload(0x9B, header);
+  out.insert(out.end(), body.begin(), body.end());
+  return out;
+}
+
+/// ActionDefineFunction2 (0x8E): parameters are bound to registers.
+inline std::vector<std::uint8_t> actionDefineFunction2(
+    const std::string& name, const std::vector<std::pair<std::uint8_t, std::string>>& params,
+    std::uint8_t register_count, std::uint16_t flags, const std::vector<std::uint8_t>& body) {
+  std::vector<std::uint8_t> header{name.begin(), name.end()};
+  header.push_back(0);
+  header.push_back(static_cast<std::uint8_t>(params.size() & 0xFFu));
+  header.push_back(static_cast<std::uint8_t>((params.size() >> 8) & 0xFFu));
+  header.push_back(register_count);
+  header.push_back(static_cast<std::uint8_t>(flags & 0xFFu));
+  header.push_back(static_cast<std::uint8_t>((flags >> 8) & 0xFFu));
+  for (const auto& [reg, param] : params) {
+    header.push_back(reg);
+    header.insert(header.end(), param.begin(), param.end());
+    header.push_back(0);
+  }
+  header.push_back(static_cast<std::uint8_t>(body.size() & 0xFFu));
+  header.push_back(static_cast<std::uint8_t>((body.size() >> 8) & 0xFFu));
+  auto out = actionWithPayload(0x8E, header);
+  out.insert(out.end(), body.begin(), body.end());
+  return out;
+}
+
+/// ActionSetTarget (0x8B) with a clip path.
+inline std::vector<std::uint8_t> actionSetTarget(const std::string& path) {
+  std::vector<std::uint8_t> payload{path.begin(), path.end()};
+  payload.push_back(0);
+  return actionWithPayload(0x8B, payload);
+}
+
+/// DoAction (tag 12) carrying `actions`.
+inline std::vector<std::uint8_t> tagDoAction(const std::vector<std::uint8_t>& actions) {
+  std::vector<std::uint8_t> tags;
+  appendTag(tags, swf::TagCode::DoAction, actions);
+  return tags;
+}
+
+/// DefineButton2 (34) with records and BUTTONCONDACTION entries.
+struct ButtonSpec {
+  std::uint16_t button_id{0};
+  bool track_as_menu{false};
+  /// (states, character id, depth)
+  std::vector<std::tuple<std::uint8_t, std::uint16_t, std::uint16_t>> records;
+  /// (conditions, actions)
+  std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>> conditions;
+};
+
+inline std::vector<std::uint8_t> tagDefineButton2(const ButtonSpec& spec) {
+  BitWriter writer;
+  writer.u16(spec.button_id);
+  writer.u8(spec.track_as_menu ? 0x01 : 0x00);
+  // ActionOffset patched after the records are written.
+  const auto action_offset_position = writer.data().size();
+  writer.u16(0);
+  for (const auto& [states, character_id, depth] : spec.records) {
+    writer.u8(states);
+    writer.u16(character_id);
+    writer.u16(depth);
+    writer.matrix(swf::Matrix{});
+    writer.align();
+    writer.cxform(swf::Cxform{}, true);
+    writer.align();
+  }
+  writer.u8(0);  // end of records
+  std::vector<std::uint8_t> payload = writer.data();
+  // Measured from the end of the ActionOffset field.
+  const auto action_offset = static_cast<std::uint16_t>(payload.size() - 5);
+  payload[action_offset_position] = static_cast<std::uint8_t>(action_offset & 0xFFu);
+  payload[action_offset_position + 1] = static_cast<std::uint8_t>(action_offset >> 8);
+  for (const auto& [conditions, actions] : spec.conditions) {
+    // CondActionSize counts the size field and the condition word.
+    const auto size = static_cast<std::uint16_t>(actions.size() + 4);
+    payload.push_back(static_cast<std::uint8_t>(size & 0xFFu));
+    payload.push_back(static_cast<std::uint8_t>(size >> 8));
+    payload.push_back(static_cast<std::uint8_t>(conditions & 0xFFu));
+    payload.push_back(static_cast<std::uint8_t>(conditions >> 8));
+    payload.insert(payload.end(), actions.begin(), actions.end());
+  }
+  payload.push_back(0);
+  payload.push_back(0);
+  std::vector<std::uint8_t> tags;
+  appendTag(tags, swf::TagCode::DefineButton2, payload);
+  return tags;
+}
+
+/// A CLIPACTIONRECORD block (ClipActionEndFlag included) for PlaceObject2.
+inline std::vector<std::uint8_t> clipActionBlock(
+    const std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>>& records) {
+  std::vector<std::uint8_t> out;
+  std::uint16_t all_events = 0;
+  for (const auto& [events, actions] : records) {
+    all_events = static_cast<std::uint16_t>(all_events | events);
+  }
+  out.push_back(static_cast<std::uint8_t>(all_events & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>(all_events >> 8));
+  if ((all_events & 0x001Fu) != 0) {  // key event flags carry a key code
+    out.push_back(0);
+    out.push_back(0);
+  }
+  for (const auto& [events, actions] : records) {
+    const auto size = static_cast<std::uint32_t>(actions.size());
+    out.push_back(static_cast<std::uint8_t>(events & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>(events >> 8));
+    out.push_back(static_cast<std::uint8_t>(size & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((size >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((size >> 16) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((size >> 24) & 0xFFu));
+    out.insert(out.end(), actions.begin(), actions.end());
+  }
+  out.push_back(0);
+  out.push_back(0);
+  out.push_back(0);
+  out.push_back(0);
+  return out;
 }
 
 inline void appendTags(std::vector<std::uint8_t>& out,

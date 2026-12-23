@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "render/surface.h"
 #include "swf/text_tags.h"
@@ -30,6 +31,36 @@ struct TextRenderResult {
   Surface surface;
   swf::Rect bounds{};
 };
+
+/// Alignment of an HTML `<p>` block.
+enum class HtmlAlign : std::uint8_t { Left, Right, Center };
+
+/// One formatted span produced by parseHtmlText.
+///
+/// `size_px` is the `<font size="...">` value in pixels (0 means "inherit the
+/// field's own font height"); `line_break` marks a `<br>` or `<p>` boundary
+/// that starts a new line before this run.
+struct HtmlRun {
+  std::string text;
+  Rgba8 color{0, 0, 0, 255};
+  bool bold{false};
+  bool italic{false};
+  bool underline{false};
+  float size_px{0.0f};
+  HtmlAlign align{HtmlAlign::Left};
+  bool line_break{false};
+};
+
+/// Parses the Flash HTML subset used by `DefineEditText`/`htmlText`:
+///
+///   <p align=...>, <br>, <b>, <i>, <u>, <font color=... size=...>,
+///   <span>/<a href=...> (stripped), comments, and the entities
+///   &amp; &lt; &gt; &quot; &apos; &nbsp; &#NNN; &#xNN;
+///
+/// Unknown tags are dropped, unbalanced close tags are ignored, and a stray
+/// '<' that never closes is kept as literal text. `base_color` seeds the run
+/// colour so tags only override what they name.
+std::vector<HtmlRun> parseHtmlText(std::string_view html, Rgba8 base_color);
 
 /// Lays out and rasterizes a DefineText / DefineText2 definition: each run is
 /// drawn with its own font, colour and text height, advancing by the record's

@@ -12,9 +12,11 @@
 #include <vector>
 
 #include "render/backend.h"
+#include "render/filter.h"
 #include "render/rasterizer.h"
 #include "render/surface.h"
 #include "render/text.h"
+#include "swf/action_types.h"
 #include "swf/bitmap_tags.h"
 #include "swf/display_tags.h"
 #include "swf/reader.h"
@@ -38,6 +40,7 @@ class CharacterDictionary {
   void addFont(swf::Font font);
   void addText(swf::TextDefinition text);
   void addEditText(swf::EditTextDefinition edit);
+  void addButton(swf::ButtonDefinition button);
 
   /// Merges a DefineFontInfo*/DefineFontName payload into an existing font.
   void mergeFontInfo(const swf::Font& info);
@@ -49,6 +52,7 @@ class CharacterDictionary {
   const swf::Font* findFont(CharacterId id) const;
   const swf::TextDefinition* findText(CharacterId id) const;
   const swf::EditTextDefinition* findEditText(CharacterId id) const;
+  const swf::ButtonDefinition* findButton(CharacterId id) const;
 
   std::size_t shapeCount() const noexcept { return shapes_.size(); }
   std::size_t spriteCount() const noexcept { return sprites_.size(); }
@@ -56,9 +60,10 @@ class CharacterDictionary {
   std::size_t fontCount() const noexcept { return fonts_.size(); }
   std::size_t textCount() const noexcept { return texts_.size(); }
   std::size_t editTextCount() const noexcept { return edit_texts_.size(); }
+  std::size_t buttonCount() const noexcept { return buttons_.size(); }
   std::size_t size() const noexcept {
     return shapes_.size() + sprites_.size() + bitmaps_.size() + fonts_.size() + texts_.size() +
-           edit_texts_.size();
+           edit_texts_.size() + buttons_.size();
   }
   bool empty() const noexcept { return size() == 0; }
 
@@ -69,6 +74,7 @@ class CharacterDictionary {
   std::unordered_map<CharacterId, swf::Font> fonts_;
   std::unordered_map<CharacterId, swf::TextDefinition> texts_;
   std::unordered_map<CharacterId, swf::EditTextDefinition> edit_texts_;
+  std::unordered_map<CharacterId, swf::ButtonDefinition> buttons_;
 };
 
 /// Converts a SWF MATRIX into stage space (translate in twips becomes pixels).
@@ -123,6 +129,17 @@ class DisplayObject {
   std::uint16_t clipDepth() const noexcept { return clip_depth_; }
   void setClipDepth(std::uint16_t clip_depth) noexcept { clip_depth_ = clip_depth; }
 
+  /// Filters applied to this object's whole subtree (PlaceObject3 FILTERLIST).
+  const std::vector<swf::Filter>& filters() const noexcept { return filters_; }
+  void setFilters(std::vector<swf::Filter> filters);
+
+  /// Bumped whenever the filter list changes, so cached filtered textures know
+  /// to re-render.
+  std::uint32_t filterVersion() const noexcept { return filter_version_; }
+
+  /// Stable texture key for the filtered composite (0 until first needed).
+  std::uint16_t filterCacheKey() const noexcept;
+
   DisplayObject* parent() const noexcept { return parent_; }
 
   virtual bool isContainer() const noexcept { return false; }
@@ -130,6 +147,7 @@ class DisplayObject {
   virtual bool isShape() const noexcept { return false; }
   virtual bool isBitmap() const noexcept { return false; }
   virtual bool isText() const noexcept { return false; }
+  virtual bool isButton() const noexcept { return false; }
 
   /// Advances this object's own timeline by one frame (containers only).
   virtual void advanceFrame() {}
@@ -153,6 +171,9 @@ class DisplayObject {
   std::uint16_t clip_depth_{0};
   bool fresh_{false};
   DisplayObject* parent_{nullptr};
+  std::vector<swf::Filter> filters_;
+  std::uint32_t filter_version_{0};
+  mutable std::uint16_t filter_cache_key_{0};
 };
 
 /// A node that owns, orders and ticks child display objects.
@@ -284,6 +305,40 @@ class TextDisplayObject : public DisplayObject {
   std::uint16_t cache_key_{0};
 };
 
+/// A placed DefineButton / DefineButton2.
+///
+/// Buttons own one child per record for the state they are currently showing
+/// (up, over or down); the hit-test state is never drawn. The state machine is
+/// driven by the host through setState()/hitTest(), and the AVM1 runtime reacts
+/// to state changes by running the matching BUTTONCONDACTIONs.
+class ButtonObject final : public DisplayObjectContainer {
+ public:
+  enum class State : std::uint8_t { Up, Over, Down };
+
+  ButtonObject(CharacterId character_id, const swf::ButtonDefinition* definition,
+               const CharacterDictionary& dictionary);
+
+  bool isButton() const noexcept override { return true; }
+  const swf::ButtonDefinition* definition() const noexcept { return definition_; }
+
+  State state() const noexcept { return state_; }
+  /// Switches the visible state, rebuilding the children when it changes.
+  void setState(State state);
+
+  /// True when `point` (in the button's own parent space) is inside the button.
+  bool hitTest(Vec2 point) const;
+
+  /// Records whose states include `mask` (e.g. ButtonStateHitTest).
+  std::vector<const swf::ButtonRecord*> recordsWithState(std::uint8_t mask) const;
+
+ private:
+  void rebuildForState();
+
+  const swf::ButtonDefinition* definition_{nullptr};
+  const CharacterDictionary* dictionary_{nullptr};
+  State state_{State::Up};
+};
+
 /// A placed DefineText / DefineText2 character.
 class TextObject final : public TextDisplayObject {
  public:
@@ -348,9 +403,20 @@ class EditTextObject final : public TextDisplayObject {
   Rgba8 background_color_{255, 255, 255, 255};
 };
 
-/// Called for every display object the timeline creates, right after its own
-/// frame 1 is applied. Hosts use it to attach script instances (SymbolClass).
-using PlaceHook = std::function<void(DisplayObject&)>;
+/// Called for every display object the timeline creates or re-places, right
+/// after the PlaceObject fields are applied. Hosts use it to attach script
+/// instances (SymbolClass, AVM1 clip actions, variable-bound text).
+using PlaceHook = std::function<void(DisplayObject&, const swf::PlaceObjectTag&)>;
+
+class MovieClipObject;
+
+/// Hook invoked when a clip's playhead enters a frame, so a script runtime can
+/// run that frame's DoAction blocks.
+class FrameScriptSink {
+ public:
+  virtual ~FrameScriptSink() = default;
+  virtual void onFrameActions(MovieClipObject& clip, const swf::TimelineFrame& frame) = 0;
+};
 
 /// A sprite instance (or the root movie): owns a playhead over its own frames.
 class MovieClipObject final : public DisplayObjectContainer {
@@ -395,6 +461,25 @@ class MovieClipObject final : public DisplayObjectContainer {
 
   /// Hook inherited by every child sprite this clip creates.
   void setPlaceHook(const PlaceHook* hook) noexcept { hook_ = hook; }
+  const PlaceHook* placeHook() const noexcept { return hook_; }
+
+  /// Script runtime notified whenever the playhead enters a frame.
+  void setFrameScriptHook(FrameScriptSink* sink) noexcept { frame_script_ = sink; }
+  FrameScriptSink* frameScriptHook() const noexcept { return frame_script_; }
+
+  /// Children that receive per-frame tick callbacks (AVM1 enterFrame handlers).
+  void addFrameListener(DisplayObject* object);
+  void removeFrameListener(DisplayObject* object);
+  const std::vector<DisplayObject*>& frameListeners() const noexcept { return frame_listeners_; }
+
+  /// Frames of this clip's timeline that have been displayed at least once.
+  std::uint16_t loadedFrames() const noexcept { return loaded_frames_; }
+
+  /// The parsed control operations of `frame` (1-based), or nullptr.
+  const swf::TimelineFrame* frameAt(std::uint16_t frame) const;
+
+  /// Moves the playhead by `delta` frames, wrapping inside the timeline.
+  void step(int delta);
 
   /// Replays the timeline from frame 1 up to the current frame, rebuilding the
   /// display list. Hosts call it after installing place hooks.
@@ -416,6 +501,9 @@ class MovieClipObject final : public DisplayObjectContainer {
   bool playing_{true};
   const std::vector<std::pair<std::string, std::uint16_t>>* labels_{nullptr};
   const PlaceHook* hook_{nullptr};
+  FrameScriptSink* frame_script_{nullptr};
+  std::vector<DisplayObject*> frame_listeners_;
+  std::uint16_t loaded_frames_{1};
 };
 
 /// One DoABC / DoABC2 tag payload, kept opaque for the host to compile.
@@ -428,6 +516,8 @@ struct AbcBlock {
 struct MovieDefinition {
   CharacterDictionary characters;
   std::vector<swf::TimelineFrame> frames;
+  /// Movie-level DoInitAction blocks, run once before the first frame.
+  std::vector<swf::ActionCode> init_actions;
   std::uint16_t frame_count{0};
   std::vector<std::pair<std::string, std::uint16_t>> frame_labels;
   std::unordered_map<CharacterId, std::string> symbol_classes;
@@ -480,12 +570,30 @@ class TextureCache {
   std::vector<TextureHandle> all_;
 };
 
+/// Everything an offscreen filter pass needs, threaded through the draw walk.
+struct RenderContext {
+  /// Buffer pool for offscreen subtree renders (nullptr disables filtering).
+  ScratchArena* scratch{nullptr};
+  /// Stage pixel size of the offscreen surfaces.
+  int width{0};
+  int height{0};
+  /// Textures created for filtered composites; released after the batch.
+  std::vector<TextureHandle>* transient_textures{nullptr};
+  /// Number of filtered objects rendered (diagnostics/tests).
+  std::size_t* filtered_objects{nullptr};
+};
+
 /// Appends the draw items for `object` and its descendants, treating `object`
 /// as a child of `parent_transform`. `scale` is stage pixels per SWF pixel.
+///
+/// Objects carrying filters are rendered into an offscreen surface from
+/// `context`, filtered there, uploaded as one texture and emitted as a single
+/// draw item, so the filter applies to the object's whole subtree.
 void collectDrawItems(const DisplayObject& object, const CharacterDictionary& characters,
                       const Mat2D& parent_transform, const ColorTransform& parent_color,
                       float scale, TextureCache& textures, Backend& backend,
-                      std::vector<DrawItem>& out);
+                      std::vector<DrawItem>& out, RenderContext* context = nullptr,
+                      bool apply_own_filters = true);
 
 /// The stage: owns the root movie clip, the framebuffer and the texture cache.
 ///
@@ -512,6 +620,8 @@ class Stage {
   void setScale(float scale);
 
   void setPlaceHook(PlaceHook hook) { place_hook_ = std::move(hook); }
+  /// Hook currently installed (clips copy the pointer when they are created).
+  const PlaceHook* placeHookRef() const noexcept { return &place_hook_; }
 
   /// Advances the root timeline one frame (and every playing descendant).
   void advanceFrame() { root_.advanceFrame(); }
@@ -521,6 +631,10 @@ class Stage {
 
   /// Number of textures created so far (diagnostics/tests).
   std::size_t textureCount() const noexcept { return textures_.size(); }
+  /// Offscreen buffer pool used by the filter pipeline.
+  ScratchArena& scratch() noexcept { return scratch_; }
+  /// Number of filter passes applied by the last render() (diagnostics/tests).
+  std::size_t filteredObjects() const noexcept { return filtered_objects_; }
   /// Drops cached textures; call before destroying the backend they belong to.
   void releaseTextures(Backend& backend);
 
@@ -532,6 +646,8 @@ class Stage {
   float scale_{1.0f};
   TextureCache textures_;
   PlaceHook place_hook_;
+  ScratchArena scratch_;
+  std::size_t filtered_objects_{0};
 };
 
 }  // namespace reflash

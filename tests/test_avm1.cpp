@@ -1,0 +1,550 @@
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "avm/avm1/action.h"
+#include "avm/avm1/clip.h"
+#include "render/displaylist.h"
+#include "support/swf_builder.h"
+#include "swf/action_tags.h"
+#include "swf/display_tags.h"
+#include "swf/reader.h"
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool passed, const char* expression, int line) {
+  if (!passed) {
+    std::fprintf(stderr, "  FAIL (line %d): %s\n", line, expression);
+    ++g_failures;
+  }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+/// Fails like CHECK but prints the runtime's warnings first, so interpreter
+/// failures point at the action that broke.
+void checkNoWarnings(const reflash::avm1::Runtime& runtime, int line) {
+  if (!runtime.warnings().empty()) {
+    std::fprintf(stderr, "  FAIL (line %d): unexpected warnings\n", line);
+    for (const auto& warning : runtime.warnings()) {
+      std::fprintf(stderr, "    %s\n", warning.c_str());
+    }
+    ++g_failures;
+  }
+}
+
+using reflash::CharacterId;
+using reflash::MovieDefinition;
+using reflash::Stage;
+using namespace reflash::test;
+
+// --- fixtures --------------------------------------------------------------
+
+/// Parses `movie_bytes` into a definition and a stage, keeping the reader alive.
+struct Fixture {
+  std::optional<swf::Reader> reader;
+  std::optional<MovieDefinition> movie;
+  std::optional<Stage> stage;
+
+  explicit Fixture(const std::vector<std::uint8_t>& bytes) {
+    swf::Diagnostic diagnostic;
+    reader = swf::Reader::open(bytes, &diagnostic);
+    if (!reader) {
+      std::fprintf(stderr, "  reader: %s\n", diagnostic.message.c_str());
+      return;
+    }
+    movie = reflash::buildMovieDefinition(*reader);
+    if (!movie) {
+      return;
+    }
+    stage.emplace(*movie);
+  }
+
+  bool ok() const { return movie.has_value() && stage.has_value(); }
+};
+
+swf::Matrix translate(float x, float y) {
+  swf::Matrix matrix;
+  matrix.translate_x = x;
+  matrix.translate_y = y;
+  return matrix;
+}
+
+// --- action parsing --------------------------------------------------------
+
+void testDoActionParsing() {
+  // DoAction with a Push of one string, then Stop.
+  auto actions = actionPushStrings({"hello"});
+  appendTags(actions, actionSimple(0x07));  // ActionStop
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  const auto movie = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{movie};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  const auto& frames = fixture.movie->frames;
+  CHECK(frames.size() == 1);
+  if (frames.empty()) {
+    return;
+  }
+  CHECK(frames[0].actions.size() == 1);
+  CHECK(frames[0].actions[0] == actions);
+}
+
+void testClipActionsParsing() {
+  // PlaceObject2 on a shape with an onLoad handler that stops the clip.
+  const auto shape_tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000},
+                                             swf::Rgba{0, 0, 255, 255});
+  auto place_spec = PlaceSpec{};
+  place_spec.depth = 1;
+  place_spec.character_id = 2;
+  place_spec.clip_actions =
+      clipActionBlock({{swf::ClipEventLoad, actionSimple(0x07)},
+                       {swf::ClipEventEnterFrame, actionPushStrings({"tick"})}});
+  auto tags = shape_tags;
+  appendTags(tags, tagPlaceObject2(place_spec));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  const auto& frames = fixture.movie->frames;
+  CHECK(!frames.empty());
+  if (frames.empty() || frames[0].ops.empty()) {
+    return;
+  }
+  const auto& place = frames[0].ops.front().place;
+  CHECK(place.clip_actions.size() == 2);
+  if (place.clip_actions.size() != 2) {
+    return;
+  }
+  CHECK(place.clip_actions[0].events == swf::ClipEventLoad);
+  CHECK(place.clip_actions[1].events == swf::ClipEventEnterFrame);
+  CHECK(place.clip_actions[1].actions == actionPushStrings({"tick"}));
+}
+
+void testButtonParsing() {
+  // DefineButton2 with up/over/down records and a press handler.
+  ButtonSpec spec;
+  spec.button_id = 5;
+  spec.records = {
+      {swf::ButtonStateUp, 2, 1},
+      {swf::ButtonStateOver, 3, 1},
+      {swf::ButtonStateDown, 4, 1},
+      {swf::ButtonStateHitTest, 2, 2},
+  };
+  spec.conditions = {{swf::ButtonOverUpToOverDown, actionSimple(0x07)}};
+  auto tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{255, 0, 0, 255});
+  appendTags(tags, tagDefineShapeRect(3, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{0, 255, 0, 255}));
+  appendTags(tags, tagDefineShapeRect(4, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{0, 0, 255, 255}));
+  appendTags(tags, tagDefineButton2(spec));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  const auto* button = fixture.movie->characters.findButton(5);
+  CHECK(button != nullptr);
+  if (button == nullptr) {
+    return;
+  }
+  CHECK(button->records.size() == 4);
+  CHECK(button->conditions.size() == 1);
+  if (!button->conditions.empty()) {
+    CHECK(button->conditions[0].conditions == swf::ButtonOverUpToOverDown);
+    CHECK(button->conditions[0].actions == actionSimple(0x07));
+  }
+}
+
+// --- interpreter -----------------------------------------------------------
+
+void testInterpreterArithmetic() {
+  auto tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{0, 0, 0, 255});
+  auto actions = actionPushInts({7, 5});
+  appendTags(actions, actionSimple(0x47));  // Add2
+  appendTags(actions, actionPushStrings({"x"}));
+  appendTags(actions, actionSimple(0x1D));  // SetVariable
+  auto body = tagDoAction(actions);
+  appendTags(tags, body);
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  fixture.stage->root().rebuild();
+
+  const auto& frame = fixture.movie->frames[0];
+  CHECK(frame.actions.size() == 1);
+  runtime.runFrameActions(fixture.stage->root(), frame);
+  checkNoWarnings(runtime, __LINE__);
+
+  const auto value = runtime.getMember(runtime.clipValue(fixture.stage->root()), "x");
+  CHECK(value.isNumber());
+  CHECK(value.asDouble() == 12.0);
+}
+
+/// Runs `comparison` against 1 and 2, tracing "taken" only when it holds.
+std::size_t runBranchTrace(std::uint8_t comparison) {
+  const auto trace_taken = actionPushStrings({"taken"});
+  std::vector<std::uint8_t> actions;
+  appendTags(actions, actionPushInts({1, 2}));
+  appendTags(actions, actionSimple(comparison));
+  // If: jump into the then-block; the Jump after it skips the block otherwise.
+  appendTags(actions, actionBranch(0x9D, 5));
+  appendTags(actions, actionBranch(0x99, static_cast<std::int16_t>(trace_taken.size() + 1)));
+  appendTags(actions, trace_taken);
+  appendTags(actions, actionSimple(0x26));  // Trace (pops the value)
+
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return 0;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+  if (!runtime.traceLog().empty()) {
+    CHECK(runtime.traceLog()[0] == "taken");
+  }
+  return runtime.traceLog().size();
+}
+
+void testInterpreterBranch() {
+  CHECK(runBranchTrace(0x48) == 1);  // 1 < 2 holds
+  CHECK(runBranchTrace(0x67) == 0);  // 1 > 2 does not
+}
+
+void testInterpreterFunction() {
+  // function add(a, b) { return a + b } trace(add(2, 3))
+  std::vector<std::uint8_t> body;
+  appendTags(body, actionPushStrings({"a"}));
+  appendTags(body, actionSimple(0x1C));  // GetVariable
+  appendTags(body, actionPushStrings({"b"}));
+  appendTags(body, actionSimple(0x1C));  // GetVariable
+  appendTags(body, actionSimple(0x47));  // Add2
+  appendTags(body, actionSimple(0x3E));  // Return
+
+  std::vector<std::uint8_t> actions;
+  appendTags(actions, actionDefineFunction("add", {"a", "b"}, body));
+  appendTags(actions, actionSimple(0x17));  // Pop the function value
+  // Stack for CallFunction: arg1, arg2, name, numArgs.
+  appendTags(actions, actionPushInts({2, 3}));
+  appendTags(actions, actionPushStrings({"add"}));
+  appendTags(actions, actionPushInts({2}));
+  appendTags(actions, actionSimple(0x3D));  // CallFunction
+  appendTags(actions, actionSimple(0x26));  // Trace (pops the result)
+
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(runtime.traceLog().size() == 1);
+  if (!runtime.traceLog().empty()) {
+    CHECK(runtime.traceLog()[0] == "5");
+  }
+}
+
+void testInterpreterFunction2Registers() {
+  // DefineFunction2 with the parameter preloaded into register 1, plus a local
+  // register slot, matching what Flash emits for real movies.
+  std::vector<std::uint8_t> body;
+  appendTags(body, actionWithPayload(0x96, {0x04, 0x01}));  // Push register 1
+  appendTags(body, actionPushInts({2}));
+  appendTags(body, actionSimple(0x47));  // Add2
+  appendTags(body, actionSimple(0x3E));  // Return
+
+  std::vector<std::uint8_t> actions;
+  appendTags(actions, actionDefineFunction2("double", {{1, "n"}}, 2, 0x0000, body));
+  appendTags(actions, actionSimple(0x17));  // Pop the function value
+  // Stack for CallFunction: arg1, name, numArgs.
+  appendTags(actions, actionPushInts({20}));
+  appendTags(actions, actionPushStrings({"double"}));
+  appendTags(actions, actionPushInts({1}));
+  appendTags(actions, actionSimple(0x3D));  // CallFunction
+  appendTags(actions, actionSimple(0x26));  // Trace
+
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(runtime.traceLog().size() == 1);
+  if (!runtime.traceLog().empty()) {
+    CHECK(runtime.traceLog()[0] == "22");
+  }
+}
+
+void testInterpreterMembersAndArrays() {
+  // obj = {}; obj.n = 4; arr = [obj.n, 1]
+  std::vector<std::uint8_t> actions;
+  appendTags(actions, actionInitObject(0));
+  appendTags(actions, actionPushStrings({"obj"}));
+  appendTags(actions, actionSimple(0x1D));  // SetVariable
+  appendTags(actions, actionPushStrings({"obj"}));
+  appendTags(actions, actionSimple(0x1C));  // GetVariable
+  appendTags(actions, actionPushStrings({"n"}));
+  appendTags(actions, actionPushInts({4}));
+  appendTags(actions, actionSimple(0x4F));  // SetMember
+  appendTags(actions, actionPushInts({4, 1}));
+  appendTags(actions, actionInitArray(2));
+  appendTags(actions, actionSimple(0x17));  // Pop
+
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+
+  const auto object = runtime.getMember(runtime.clipValue(fixture.stage->root()), "obj");
+  CHECK(object.isObject());
+  const auto member = runtime.getMember(object, "n");
+  CHECK(member.isNumber());
+  CHECK(member.asDouble() == 4.0);
+}
+
+// --- runtime ---------------------------------------------------------------
+
+void testRuntimeStopsTimeline() {
+  // A one-frame movie whose DoAction calls stop().
+  auto tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{9, 9, 9, 255});
+  auto place_spec = PlaceSpec{};
+  place_spec.depth = 1;
+  place_spec.character_id = 2;
+  appendTags(tags, tagPlaceObject2(place_spec));
+  // CallMethod: object (_root), name ("stop"), then the arg count.
+  std::vector<std::uint8_t> actions = actionPushStrings({"_root"});
+  appendTags(actions, actionSimple(0x1C));  // GetVariable
+  appendTags(actions, actionPushStrings({"stop"}));
+  appendTags(actions, actionPushInts({0}));
+  appendTags(actions, actionSimple(0x52));  // CallMethod
+  appendTags(tags, tagDoAction(actions));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  fixture.stage->root().rebuild();
+  CHECK(fixture.stage->root().isPlaying());
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(!fixture.stage->root().isPlaying());
+}
+
+void testRuntimeClipProperties() {
+  // _x = 40; _alpha = 50 on a placed clip, via SetProperty.
+  auto tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{1, 2, 3, 255});
+  auto place_spec = PlaceSpec{};
+  place_spec.depth = 1;
+  place_spec.character_id = 2;
+  place_spec.name = std::string{"box"};
+  place_spec.matrix = translate(0.0f, 0.0f);
+  appendTags(tags, tagPlaceObject2(place_spec));
+
+  // SetProperty(target, index, value): value, target, index on the stack.
+  std::vector<std::uint8_t> actions;
+  appendTags(actions, actionPushInts({40}));
+  appendTags(actions, actionPushStrings({"_root.box"}));
+  appendTags(actions, actionSimple(0x1C));  // GetVariable
+  appendTags(actions, actionPushInts({0}));  // _x
+  appendTags(actions, actionSimple(0x23));  // SetProperty
+  appendTags(actions, actionPushInts({50}));
+  appendTags(actions, actionPushStrings({"_root.box"}));
+  appendTags(actions, actionSimple(0x1C));
+  appendTags(actions, actionPushInts({6}));  // _alpha
+  appendTags(actions, actionSimple(0x23));
+  appendTags(tags, tagDoAction(actions));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  fixture.stage->root().rebuild();
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+
+  reflash::DisplayObject* box = runtime.resolveTarget("_root.box");
+  CHECK(box != nullptr);
+  if (box == nullptr) {
+    return;
+  }
+  // Clip transforms store translations in stage pixels.
+  CHECK(std::abs(box->transform().tx - 40.0f) < 0.01f);
+  CHECK(std::abs(box->colorTransform().mul_a - 0.5f) < 0.001f);
+}
+
+void testRuntimeInterval() {
+  // setInterval(callback, 100) with a bytecode callback that traces.
+  std::vector<std::uint8_t> callback_body = actionPushStrings({"tick"});
+  appendTags(callback_body, actionSimple(0x26));  // Trace
+  appendTags(callback_body, actionSimple(0x17));  // Pop
+  appendTags(callback_body, actionSimple(0x3E));  // Return undefined? use push undefined
+  callback_body.pop_back();
+  appendTags(callback_body, actionPushUndefined());
+  appendTags(callback_body, actionSimple(0x3E));
+
+  std::vector<std::uint8_t> actions;
+  appendTags(actions, actionDefineFunction("tick", {}, callback_body));
+  appendTags(actions, actionSimple(0x17));  // Pop the defined function
+  // CallFunction: callback, interval, name, numArgs.
+  appendTags(actions, actionPushStrings({"tick"}));
+  appendTags(actions, actionSimple(0x1C));  // GetVariable
+  appendTags(actions, actionPushInts({100}));
+  appendTags(actions, actionPushStrings({"setInterval"}));
+  appendTags(actions, actionPushInts({2}));
+  appendTags(actions, actionSimple(0x3D));  // CallFunction
+
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(runtime.intervalCount() == 1);
+
+  runtime.advance(250.0);
+  CHECK(runtime.intervalFires() == 2);
+  CHECK(runtime.traceLog().size() == 2);
+  if (!runtime.traceLog().empty()) {
+    CHECK(runtime.traceLog()[0] == "tick");
+  }
+}
+
+void testRuntimeVariableBoundText() {
+  // A dynamic text field bound to `score` shows the value assigned by script.
+  auto tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{0, 0, 0, 255});
+  auto place_spec = PlaceSpec{};
+  place_spec.depth = 1;
+  place_spec.character_id = 2;
+  place_spec.name = std::string{"box"};
+  appendTags(tags, tagPlaceObject2(place_spec));
+  std::vector<std::uint8_t> actions;
+  appendTags(actions, actionPushStrings({"hello"}));
+  appendTags(actions, actionPushStrings({"score"}));
+  appendTags(actions, actionSimple(0x1D));  // SetVariable
+  appendTags(tags, tagDoAction(actions));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+  const auto value = runtime.getMember(runtime.clipValue(fixture.stage->root()), "score");
+  CHECK(reflash::avm1::toString(value) == "hello");
+}
+
+void testRuntimeTargetResolution() {
+  auto tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{0, 0, 0, 255});
+  auto place_spec = PlaceSpec{};
+  place_spec.depth = 1;
+  place_spec.character_id = 2;
+  place_spec.name = std::string{"box"};
+  appendTags(tags, tagPlaceObject2(place_spec));
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  fixture.stage->root().rebuild();
+
+  reflash::DisplayObject* box = runtime.resolveTarget("_root.box");
+  CHECK(box != nullptr);
+  if (box == nullptr) {
+    return;
+  }
+  CHECK(runtime.targetPath(*box) == "_level0.box");
+  CHECK(runtime.resolveClip(runtime.clipValue(*box)) == box);
+  CHECK(runtime.resolveTarget("_root.missing") == nullptr);
+}
+
+}  // namespace
+
+int main() {
+  testDoActionParsing();
+  testClipActionsParsing();
+  testButtonParsing();
+  testInterpreterArithmetic();
+  testInterpreterBranch();
+  testInterpreterFunction();
+  testInterpreterFunction2Registers();
+  testInterpreterMembersAndArrays();
+  testRuntimeStopsTimeline();
+  testRuntimeClipProperties();
+  testRuntimeInterval();
+  testRuntimeVariableBoundText();
+  testRuntimeTargetResolution();
+
+  if (g_failures == 0) {
+    std::printf("avm1: all checks passed\n");
+    return 0;
+  }
+  std::fprintf(stderr, "avm1: %d check(s) failed\n", g_failures);
+  return 1;
+}

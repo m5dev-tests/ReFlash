@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "avm/avm1/clip.h"
 #include "avm/avm2/interp.h"
 #include "avm/native/bitmap_natives.h"
 #include "avm/native/display_natives.h"
@@ -128,6 +129,18 @@ int renderFrames(const swf::Reader& reader, const Options& options) {
     }
   }
 
+  // ActionScript 1/2: install the runtime so frame actions, clip events,
+  // buttons, setInterval and variable-bound text work without ABC.
+  std::unique_ptr<reflash::avm1::Runtime> avm1;
+  if (movie->abc_blocks.empty()) {
+    avm1 = std::make_unique<reflash::avm1::Runtime>(*movie, stage);
+    avm1->setTraceSink([](std::string_view line) {
+      std::printf("trace: %.*s\n", static_cast<int>(line.size()), line.data());
+    });
+    avm1->installHooks();
+    stage.root().rebuild();
+  }
+
   std::error_code error;
   std::filesystem::create_directories(options.out_dir, error);
   if (error) {
@@ -148,7 +161,16 @@ int renderFrames(const swf::Reader& reader, const Options& options) {
     }
     std::printf("%s: frame %d/%d (%ux%u)\n", path.string().c_str(), frame, options.frames,
                 static_cast<unsigned>(stage.width()), static_cast<unsigned>(stage.height()));
+    if (avm1) {
+      const double frame_ms = movie->frame_rate > 0.0f ? 1000.0 / movie->frame_rate : 0.0;
+      avm1->advance(frame_ms);
+    }
     stage.advanceFrame();
+  }
+  if (avm1) {
+    for (const auto& warning : avm1->warnings()) {
+      std::fprintf(stderr, "avm1: %s\n", warning.c_str());
+    }
   }
   stage.releaseTextures(backend);
   return 0;

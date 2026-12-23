@@ -1,0 +1,336 @@
+#include "swf/action_tags.h"
+
+#include <string>
+
+#include "swf/stream.h"
+
+namespace swf {
+namespace {
+
+void fail(Diagnostic* diagnostic, std::string message, std::size_t offset) {
+  if (diagnostic != nullptr) {
+    diagnostic->message = std::move(message);
+    diagnostic->offset = offset;
+  }
+}
+
+constexpr std::uint16_t kKeyEventMask =
+    ClipEventKeyUp | ClipEventKeyDown | ClipEventMouseUp | ClipEventMouseDown | ClipEventMouseMove;
+
+/// Reads one BUTTONRECORD, or nullopt at the terminating zero flag byte.
+std::optional<std::optional<ButtonRecord>> readButtonRecord(ByteReader& reader,
+                                                            Diagnostic* diagnostic) {
+  const auto flags = reader.u8();
+  if (!flags) {
+    fail(diagnostic, "BUTTONRECORD: truncated flags", reader.position());
+    return std::nullopt;
+  }
+  if (*flags == 0) {
+    return std::optional<ButtonRecord>{};  // terminator
+  }
+  ButtonRecord record;
+  record.states = static_cast<std::uint8_t>(*flags & 0x0Fu);
+  record.has_blend_mode = (*flags & 0x20u) != 0;
+  const auto character = reader.u16();
+  const auto depth = reader.u16();
+  if (!character || !depth) {
+    fail(diagnostic, "BUTTONRECORD: truncated character/depth", reader.position());
+    return std::nullopt;
+  }
+  record.character_id = *character;
+  record.depth = *depth;
+
+  BitReader bits{reader.rest()};
+  // MATRIX is inline here (no length prefix).
+  Matrix matrix;
+  const auto has_scale = bits.readUnsignedBits(1);
+  if (!has_scale) {
+    fail(diagnostic, "BUTTONRECORD: truncated matrix", reader.position());
+    return std::nullopt;
+  }
+  if (*has_scale != 0) {
+    const auto nbits = bits.readUnsignedBits(5);
+    if (!nbits) {
+      return std::nullopt;
+    }
+    const auto sx = bits.readSignedBits(*nbits);
+    const auto sy = bits.readSignedBits(*nbits);
+    if (!sx || !sy) {
+      return std::nullopt;
+    }
+    matrix.scale_x = static_cast<float>(*sx) / 65536.0f;
+    matrix.scale_y = static_cast<float>(*sy) / 65536.0f;
+  }
+  const auto has_rotate = bits.readUnsignedBits(1);
+  if (!has_rotate) {
+    return std::nullopt;
+  }
+  if (*has_rotate != 0) {
+    const auto nbits = bits.readUnsignedBits(5);
+    if (!nbits) {
+      return std::nullopt;
+    }
+    const auto skew0 = bits.readSignedBits(*nbits);
+    const auto skew1 = bits.readSignedBits(*nbits);
+    if (!skew0 || !skew1) {
+      return std::nullopt;
+    }
+    matrix.rotate_skew0 = static_cast<float>(*skew0) / 65536.0f;
+    matrix.rotate_skew1 = static_cast<float>(*skew1) / 65536.0f;
+  }
+  const auto ntranslate = bits.readUnsignedBits(5);
+  if (!ntranslate) {
+    return std::nullopt;
+  }
+  const auto tx = bits.readSignedBits(*ntranslate);
+  const auto ty = bits.readSignedBits(*ntranslate);
+  if (!tx || !ty) {
+    return std::nullopt;
+  }
+  matrix.translate_x = *tx;
+  matrix.translate_y = *ty;
+  bits.alignToByte();
+  if (!reader.skip(bits.bytePosition())) {
+    fail(diagnostic, "BUTTONRECORD: matrix overruns the record", reader.position());
+    return std::nullopt;
+  }
+
+  // CXFORMWITHALPHA follows, also inline.
+  BitReader cxform_bits{reader.rest()};
+  const auto has_add = cxform_bits.readUnsignedBits(1);
+  const auto has_mult = cxform_bits.readUnsignedBits(1);
+  const auto cxform_nbits = cxform_bits.readUnsignedBits(4);
+  if (!has_add || !has_mult || !cxform_nbits) {
+    fail(diagnostic, "BUTTONRECORD: truncated colour transform", reader.position());
+    return std::nullopt;
+  }
+  Cxform cxform;
+  cxform.has_alpha = true;
+  cxform.has_add = *has_add != 0;
+  cxform.has_multiply = *has_mult != 0;
+  float* mul_terms[4] = {&cxform.mul_r, &cxform.mul_g, &cxform.mul_b, &cxform.mul_a};
+  float* add_terms[4] = {&cxform.add_r, &cxform.add_g, &cxform.add_b, &cxform.add_a};
+  if (cxform.has_multiply) {
+    for (float* term : mul_terms) {
+      const auto raw = cxform_bits.readSignedBits(*cxform_nbits);
+      if (!raw) {
+        return std::nullopt;
+      }
+      *term = static_cast<float>(*raw) / 256.0f;
+    }
+  }
+  if (cxform.has_add) {
+    for (float* term : add_terms) {
+      const auto raw = cxform_bits.readSignedBits(*cxform_nbits);
+      if (!raw) {
+        return std::nullopt;
+      }
+      *term = static_cast<float>(*raw);
+    }
+  }
+  cxform_bits.alignToByte();
+  if (!reader.skip(cxform_bits.bytePosition())) {
+    fail(diagnostic, "BUTTONRECORD: colour transform overruns the record", reader.position());
+    return std::nullopt;
+  }
+  record.matrix = matrix;
+  record.cxform = cxform;
+  record.has_cxform = cxform.has_add || cxform.has_multiply;
+
+  if (record.has_blend_mode) {
+    const auto blend = reader.u8();
+    const auto filter_count = reader.u8();
+    if (!blend || !filter_count) {
+      fail(diagnostic, "BUTTONRECORD: truncated blend/filter data", reader.position());
+      return std::nullopt;
+    }
+    record.blend_mode = *blend;
+    if (*filter_count != 0) {
+      std::size_t consumed = 0;
+      if (!parseFilterList(reader.rest(), consumed, diagnostic)) {
+        return std::nullopt;
+      }
+      if (!reader.skip(consumed)) {
+        return std::nullopt;
+      }
+    }
+  }
+  return std::optional<ButtonRecord>{record};
+}
+
+}  // namespace
+
+std::optional<std::vector<ClipActionRecord>> parseClipActions(
+    std::span<const std::uint8_t> payload, std::size_t& consumed, Diagnostic* diagnostic) {
+  ByteReader reader{payload};
+  std::vector<ClipActionRecord> records;
+  consumed = 0;
+  // Reserved(2 bits) + AllEventFlags(14 bits) for SWF 6+.
+  const auto flags = reader.u16();
+  if (!flags) {
+    fail(diagnostic, "CLIPACTIONS: missing event flags", 0);
+    return std::nullopt;
+  }
+  const std::uint16_t all_events = *flags;
+  if (all_events == 0) {
+    consumed = reader.position();
+    return records;
+  }
+  const bool any_key = (all_events & kKeyEventMask) != 0;
+  if (any_key) {
+    const auto key = reader.u16();
+    if (!key) {
+      fail(diagnostic, "CLIPACTIONS: truncated key code", reader.position());
+      return std::nullopt;
+    }
+  }
+  for (;;) {
+    const auto event_flags = reader.u16();
+    if (!event_flags) {
+      fail(diagnostic, "CLIPACTIONS: truncated record flags", reader.position());
+      return std::nullopt;
+    }
+    if (*event_flags == 0) {
+      break;
+    }
+    ClipActionRecord record;
+    record.events = *event_flags;
+    if ((*event_flags & kKeyEventMask) != 0) {
+      const auto key = reader.u16();
+      if (!key) {
+        fail(diagnostic, "CLIPACTIONS: truncated record key", reader.position());
+        return std::nullopt;
+      }
+      record.key_code = *key;
+    }
+    const auto length = reader.u32();
+    if (!length) {
+      fail(diagnostic, "CLIPACTIONS: truncated action length", reader.position());
+      return std::nullopt;
+    }
+    const auto actions = reader.subspan(*length);
+    if (!actions) {
+      fail(diagnostic, "CLIPACTIONS: action block overruns the tag", reader.position());
+      return std::nullopt;
+    }
+    record.actions.assign(actions->begin(), actions->end());
+    records.push_back(std::move(record));
+  }
+  consumed = reader.position();
+  return records;
+}
+
+std::optional<ButtonDefinition> parseDefineButton2(std::span<const std::uint8_t> payload,
+                                                   Diagnostic* diagnostic) {
+  ByteReader reader{payload};
+  ButtonDefinition button;
+  const auto id = reader.u16();
+  const auto flags = reader.u8();
+  const auto action_offset = reader.u16();
+  if (!id || !flags || !action_offset) {
+    fail(diagnostic, "DefineButton2: truncated header", reader.position());
+    return std::nullopt;
+  }
+  button.button_id = *id;
+  button.track_as_menu = (*flags & 0x01u) != 0;
+
+  for (;;) {
+    const std::size_t record_start = reader.position();
+    auto record = readButtonRecord(reader, diagnostic);
+    if (!record) {
+      return std::nullopt;
+    }
+    if (!record->has_value()) {
+      break;
+    }
+    if (reader.position() == record_start) {
+      fail(diagnostic, "DefineButton2: button record made no progress", reader.position());
+      return std::nullopt;
+    }
+    button.records.push_back(std::move(**record));
+  }
+
+  if (*action_offset > 0) {
+    // The offset is measured from the end of the ActionOffset field.
+    const std::size_t actions_start = 5 + static_cast<std::size_t>(*action_offset);
+    if (actions_start > payload.size()) {
+      fail(diagnostic, "DefineButton2: action offset past the tag", reader.position());
+      return std::nullopt;
+    }
+    ByteReader action_reader{payload.subspan(actions_start)};
+    for (;;) {
+      const auto size = action_reader.u16();
+      if (!size) {
+        fail(diagnostic, "DefineButton2: truncated condition record", reader.position());
+        return std::nullopt;
+      }
+      if (*size == 0) {
+        break;
+      }
+      const auto conditions = action_reader.u16();
+      if (!conditions) {
+        fail(diagnostic, "DefineButton2: truncated condition flags", reader.position());
+        return std::nullopt;
+      }
+      ButtonCondAction condition;
+      condition.conditions = *conditions;
+      // The key code shares the condition word (bits 9..15) in SWF 6 and later.
+      if ((*conditions & ButtonKeyPress) != 0) {
+        condition.key_code = static_cast<std::uint16_t>((*conditions >> 9) & 0x7Fu);
+      }
+      // CondActionSize counts the size field and the condition word.
+      const std::size_t action_bytes = *size > 4 ? static_cast<std::size_t>(*size) - 4 : 0;
+      const auto actions = action_reader.subspan(action_bytes);
+      if (!actions) {
+        fail(diagnostic, "DefineButton2: action block overruns the tag", reader.position());
+        return std::nullopt;
+      }
+      condition.actions.assign(actions->begin(), actions->end());
+      button.conditions.push_back(std::move(condition));
+    }
+  }
+  return button;
+}
+
+std::optional<ButtonDefinition> parseDefineButton(std::span<const std::uint8_t> payload,
+                                                  Diagnostic* diagnostic) {
+  ByteReader reader{payload};
+  ButtonDefinition button;
+  const auto id = reader.u16();
+  if (!id) {
+    fail(diagnostic, "DefineButton: truncated id", reader.position());
+    return std::nullopt;
+  }
+  button.button_id = *id;
+
+  for (;;) {
+    auto record = readButtonRecord(reader, diagnostic);
+    if (!record) {
+      return std::nullopt;
+    }
+    if (!record->has_value()) {
+      break;
+    }
+    button.records.push_back(std::move(**record));
+  }
+
+  // The rest of the tag is a normal tag stream: character definitions plus the
+  // DoAction that runs on release.
+  TagWalker walker{reader.rest()};
+  while (const auto tag = walker.next()) {
+    if (tag->code == TagCode::End) {
+      break;
+    }
+    if (tag->code == TagCode::DoAction) {
+      const auto payload_bytes = walker.payload(*tag);
+      button.legacy_actions.assign(payload_bytes.begin(), payload_bytes.end());
+    }
+  }
+  if (walker.failed()) {
+    fail(diagnostic, "DefineButton: " + walker.diagnostic().message, reader.position());
+    return std::nullopt;
+  }
+  return button;
+}
+
+}  // namespace swf

@@ -6,6 +6,8 @@
 #include <string>
 #include <utility>
 
+#include "render/sw/backend_sw.h"
+#include "swf/action_tags.h"
 #include "swf/display_tags.h"
 #include "swf/stream.h"
 
@@ -117,6 +119,9 @@ void applyPlaceFields(DisplayObject& object, const swf::PlaceObjectTag& place) {
   if (place.has_color_transform) {
     object.setColorTransform(cxformToColorTransform(place.color_transform));
   }
+  if (!place.filters.empty()) {
+    object.setFilters(place.filters);
+  }
   if (place.has_name && !place.name.empty()) {
     object.setName(place.name);
   }
@@ -213,6 +218,15 @@ const swf::EditTextDefinition* CharacterDictionary::findEditText(CharacterId id)
   return found != edit_texts_.end() ? &found->second : nullptr;
 }
 
+void CharacterDictionary::addButton(swf::ButtonDefinition button) {
+  buttons_.insert_or_assign(button.button_id, std::move(button));
+}
+
+const swf::ButtonDefinition* CharacterDictionary::findButton(CharacterId id) const {
+  const auto found = buttons_.find(id);
+  return found != buttons_.end() ? &found->second : nullptr;
+}
+
 const swf::DecodedBitmap* CharacterDictionary::findBitmapInfo(CharacterId id) const {
   const auto found = bitmaps_.find(id);
   return found != bitmaps_.end() ? &found->second : nullptr;
@@ -279,6 +293,23 @@ DisplayObject* DisplayObjectContainer::childByName(std::string_view name) const 
 
 DisplayObject* DisplayObjectContainer::childAt(std::size_t index) const {
   return index < children_.size() ? children_[index].get() : nullptr;
+}
+
+void DisplayObject::setFilters(std::vector<swf::Filter> filters) {
+  if (filters_ == filters) {
+    return;
+  }
+  filters_ = std::move(filters);
+  ++filter_version_;
+}
+
+std::uint16_t DisplayObject::filterCacheKey() const noexcept {
+  if (filter_cache_key_ == 0) {
+    // 0xE000 sits above the text keys (0xC000) and the bitmap bridge (0x8000).
+    static std::uint16_t next = 0xE000;
+    filter_cache_key_ = next++;
+  }
+  return filter_cache_key_;
 }
 
 void DisplayObjectContainer::removeAllChildren() {
@@ -417,13 +448,56 @@ void MovieClipObject::prevFrame() {
 
 void MovieClipObject::enterFrame(std::uint16_t frame) {
   current_frame_ = std::max<std::uint16_t>(1, frame);
+  loaded_frames_ = std::max(loaded_frames_, current_frame_);
   if (frames_ == nullptr) {
     return;
   }
   const auto index = static_cast<std::size_t>(current_frame_ - 1);
   if (index < frames_->size()) {
     applyOps((*frames_)[index]);
+    // Frame scripts run after the frame's display list changes are applied.
+    if (frame_script_ != nullptr) {
+      frame_script_->onFrameActions(*this, (*frames_)[index]);
+    }
   }
+}
+
+void MovieClipObject::addFrameListener(DisplayObject* object) {
+  if (object == nullptr) {
+    return;
+  }
+  if (std::find(frame_listeners_.begin(), frame_listeners_.end(), object) ==
+      frame_listeners_.end()) {
+    frame_listeners_.push_back(object);
+  }
+}
+
+void MovieClipObject::removeFrameListener(DisplayObject* object) {
+  frame_listeners_.erase(std::remove(frame_listeners_.begin(), frame_listeners_.end(), object),
+                         frame_listeners_.end());
+}
+
+const swf::TimelineFrame* MovieClipObject::frameAt(std::uint16_t frame) const {
+  if (frames_ == nullptr || frame == 0) {
+    return nullptr;
+  }
+  const auto index = static_cast<std::size_t>(frame - 1);
+  return index < frames_->size() ? &(*frames_)[index] : nullptr;
+}
+
+void MovieClipObject::step(int delta) {
+  if (total_frames_ == 0) {
+    return;
+  }
+  const int last = static_cast<int>(total_frames_);
+  int next = static_cast<int>(current_frame_) + delta;
+  while (next > last) {
+    next -= last;
+  }
+  while (next < 1) {
+    next += last;
+  }
+  enterFrame(static_cast<std::uint16_t>(next));
 }
 
 void MovieClipObject::advanceFrame() {
@@ -470,6 +544,113 @@ void MovieClipObject::applyOps(const swf::TimelineFrame& ops) {
 void MovieClipObject::applyRemove(const swf::RemoveObjectTag& remove) {
   // RemoveObject's character id is informational; the depth identifies the slot.
   (void)removeChildAtDepth(remove.depth);
+}
+
+// --- buttons ---------------------------------------------------------------
+
+namespace {
+
+/// Bounds of a character in twips, for hit testing; empty when unknown.
+swf::Rect characterBounds(const CharacterDictionary& dictionary, CharacterId id) {
+  if (const auto* shape = dictionary.findShape(id)) {
+    return shape->bounds;
+  }
+  if (const auto* sprite = dictionary.findSprite(id)) {
+    // A sprite's bounds are not tracked yet; treat it as covering its stage.
+    (void)sprite;
+  }
+  return swf::Rect{};
+}
+
+bool rectContains(const swf::Rect& rect, Vec2 point_px) {
+  const float xmin = static_cast<float>(rect.xmin) * kTwipsToPixels;
+  const float xmax = static_cast<float>(rect.xmax) * kTwipsToPixels;
+  const float ymin = static_cast<float>(rect.ymin) * kTwipsToPixels;
+  const float ymax = static_cast<float>(rect.ymax) * kTwipsToPixels;
+  return point_px.x >= xmin && point_px.x <= xmax && point_px.y >= ymin &&
+         point_px.y <= ymax;
+}
+
+}  // namespace
+
+ButtonObject::ButtonObject(CharacterId character_id, const swf::ButtonDefinition* definition,
+                           const CharacterDictionary& dictionary)
+    : DisplayObjectContainer(character_id), definition_(definition), dictionary_(&dictionary) {
+  rebuildForState();
+}
+
+std::vector<const swf::ButtonRecord*> ButtonObject::recordsWithState(std::uint8_t mask) const {
+  std::vector<const swf::ButtonRecord*> records;
+  if (definition_ == nullptr) {
+    return records;
+  }
+  for (const auto& record : definition_->records) {
+    if ((record.states & mask) != 0) {
+      records.push_back(&record);
+    }
+  }
+  return records;
+}
+
+void ButtonObject::rebuildForState() {
+  removeAllChildren();
+  if (definition_ == nullptr || dictionary_ == nullptr) {
+    return;
+  }
+  const std::uint8_t mask = state_ == State::Down   ? swf::ButtonStateDown
+                            : state_ == State::Over ? swf::ButtonStateOver
+                                                    : swf::ButtonStateUp;
+  for (const auto* record : recordsWithState(mask)) {
+    std::unique_ptr<DisplayObject> child;
+    if (const auto* shape = dictionary_->findShape(record->character_id)) {
+      child = std::make_unique<ShapeObject>(record->character_id, shape);
+    } else if (const auto* sprite = dictionary_->findSprite(record->character_id)) {
+      child = std::make_unique<MovieClipObject>(record->character_id, *dictionary_, *sprite);
+    } else if (const auto* text = dictionary_->findText(record->character_id)) {
+      child = std::make_unique<TextObject>(record->character_id, text);
+    }
+    if (child == nullptr) {
+      continue;
+    }
+    child->setDepth(record->depth);
+    child->setTransform(matrixToMat2D(record->matrix));
+    if (record->has_cxform) {
+      child->setColorTransform(cxformToColorTransform(record->cxform));
+    }
+    addChild(std::move(child));
+  }
+  clearFreshFlags();
+}
+
+void ButtonObject::setState(State state) {
+  if (state == state_) {
+    return;
+  }
+  state_ = state;
+  rebuildForState();
+}
+
+bool ButtonObject::hitTest(Vec2 point) const {
+  if (definition_ == nullptr) {
+    return false;
+  }
+  // The hit-test state wins when present; otherwise the up state defines the
+  // clickable area, which is what Flash does for buttons without one.
+  const auto candidates = recordsWithState(swf::ButtonStateHitTest);
+  const auto& records = candidates.empty() ? recordsWithState(swf::ButtonStateUp) : candidates;
+  for (const auto* record : records) {
+    const swf::Rect bounds = characterBounds(*dictionary_, record->character_id);
+    const Mat2D local = matrixToMat2D(record->matrix);
+    const auto inverse = local.inverse();
+    if (!inverse) {
+      continue;
+    }
+    const Vec2 in_record = inverse->apply(point);
+    if (rectContains(bounds, in_record)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // --- text objects ----------------------------------------------------------
@@ -655,6 +836,8 @@ std::unique_ptr<DisplayObject> MovieClipObject::createObject(
     created = std::make_unique<TextObject>(character_id, text);
   } else if (const auto* edit = dictionary_->findEditText(character_id)) {
     created = std::make_unique<EditTextObject>(character_id, *edit);
+  } else if (const auto* button = dictionary_->findButton(character_id)) {
+    created = std::make_unique<ButtonObject>(character_id, button, *dictionary_);
   } else {
     // Buttons, video and sounds are not modelled yet.
     return nullptr;
@@ -663,7 +846,7 @@ std::unique_ptr<DisplayObject> MovieClipObject::createObject(
   created->setDepth(place.depth);
   applyPlaceFields(*created, place);
   if (hook_ != nullptr && *hook_) {
-    (*hook_)(*created);
+    (*hook_)(*created, place);
   }
   return created;
 }
@@ -820,6 +1003,19 @@ std::optional<MovieDefinition> buildMovieDefinition(std::span<const std::uint8_t
         movie.characters.addEditText(std::move(*edit));
         break;
       }
+      case swf::TagCode::DefineButton:
+      case swf::TagCode::DefineButton2: {
+        swf::Diagnostic button_diagnostic;
+        auto button = tag->code == swf::TagCode::DefineButton
+                          ? swf::parseDefineButton(payload, &button_diagnostic)
+                          : swf::parseDefineButton2(payload, &button_diagnostic);
+        if (!button) {
+          movie.skipped_characters.push_back(std::move(button_diagnostic));
+          break;
+        }
+        movie.characters.addButton(std::move(*button));
+        break;
+      }
       case swf::TagCode::DefineSprite: {
         swf::Diagnostic sprite_diagnostic;
         auto sprite = swf::parseDefineSprite(payload, &sprite_diagnostic);
@@ -855,6 +1051,15 @@ std::optional<MovieDefinition> buildMovieDefinition(std::span<const std::uint8_t
         current.ops.push_back(std::move(op));
         break;
       }
+      case swf::TagCode::DoAction:
+        current.actions.emplace_back(payload.begin(), payload.end());
+        break;
+      case swf::TagCode::DoInitAction:
+        // UI16 character id, then the action block for that character.
+        if (payload.size() > 2) {
+          movie.init_actions.emplace_back(payload.begin() + 2, payload.end());
+        }
+        break;
       case swf::TagCode::ShowFrame:
         frames.push_back(std::move(current));
         current = swf::TimelineFrame{};
@@ -1002,7 +1207,8 @@ void TextureCache::release(Backend& backend) {
 void collectDrawItems(const DisplayObject& object, const CharacterDictionary& characters,
                       const Mat2D& parent_transform, const ColorTransform& parent_color,
                       float scale, TextureCache& textures, Backend& backend,
-                      std::vector<DrawItem>& out) {
+                      std::vector<DrawItem>& out, RenderContext* context,
+                      bool apply_own_filters) {
   if (!object.visible()) {
     return;
   }
@@ -1010,6 +1216,56 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
   const Mat2D world = parent_transform * object.transform();
   const ColorTransform color = concatColorTransforms(parent_color, object.colorTransform());
   if (color.mul_a <= 0.0f) {
+    return;
+  }
+
+  if (apply_own_filters && !object.filters().empty() && context != nullptr &&
+      context->scratch != nullptr &&
+      context->width > 0 && context->height > 0) {
+    // Render the subtree on its own, filter it, then composite the result as a
+    // single textured quad. The object's own transform and colour are baked
+    // into the offscreen pixels, so the quad only needs the parent's colour.
+    auto surface = context->scratch->acquire(context->width, context->height);
+    BackendSW offscreen;
+    TextureCache offscreen_textures;
+    std::vector<DrawItem> sub_items;
+    const std::size_t transient_before =
+        context->transient_textures != nullptr ? context->transient_textures->size() : 0;
+    offscreen.beginFrame(*surface);
+    // The object's own filters are what we are about to apply, so its subtree
+    // render must skip them (children keep theirs).
+    collectDrawItems(object, characters, Mat2D{}, ColorTransform{}, scale, offscreen_textures,
+                     offscreen, sub_items, context, false);
+    if (!sub_items.empty()) {
+      offscreen.drawBatch(sub_items);
+    }
+    offscreen.endFrame();
+    // Nested filtered objects uploaded textures to the throwaway backend.
+    if (context->transient_textures != nullptr) {
+      for (std::size_t i = transient_before; i < context->transient_textures->size(); ++i) {
+        offscreen.releaseTexture((*context->transient_textures)[i]);
+      }
+      context->transient_textures->resize(transient_before);
+    }
+
+    applyFilters(*surface, object.filters(), *context->scratch);
+
+    const TextureHandle handle = backend.createTexture(*surface);
+    if (handle != kNoTexture) {
+      DrawItem item;
+      item.texture = handle;
+      item.transform = Mat2D::scaling(static_cast<float>(surface->width()),
+                                      static_cast<float>(surface->height()));
+      item.color = parent_color;
+      item.blend = object.blendMode();
+      out.push_back(item);
+      if (context->transient_textures != nullptr) {
+        context->transient_textures->push_back(handle);
+      }
+    }
+    if (context->filtered_objects != nullptr) {
+      ++*context->filtered_objects;
+    }
     return;
   }
 
@@ -1097,7 +1353,7 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
   if (object.isContainer()) {
     const auto& container = static_cast<const DisplayObjectContainer&>(object);
     for (const auto& child : container.children()) {
-      collectDrawItems(*child, characters, world, color, scale, textures, backend, out);
+      collectDrawItems(*child, characters, world, color, scale, textures, backend, out, context);
     }
   }
 }
@@ -1107,14 +1363,29 @@ void Stage::render(Backend& backend) {
   backend.beginFrame(surface_);
   std::vector<DrawItem> items;
   const Mat2D zoom = Mat2D::scaling(scale_, scale_);
+  filtered_objects_ = 0;
+  std::vector<TextureHandle> transient;
+  RenderContext context;
+  context.scratch = &scratch_;
+  context.width = surface_.width();
+  context.height = surface_.height();
+  context.transient_textures = &transient;
+  context.filtered_objects = &filtered_objects_;
   for (const auto& child : root_.children()) {
     collectDrawItems(*child, movie_->characters, zoom, ColorTransform{}, scale_, textures_, backend,
-                     items);
+                     items, &context);
   }
   if (!items.empty()) {
     backend.drawBatch(items);
   }
   backend.endFrame();
+  // Filtered composites are re-rendered every frame, so their uploads are
+  // one-shot: drop them before the next frame.
+  for (const TextureHandle handle : transient) {
+    backend.releaseTexture(handle);
+  }
+  // Every filter pass ran inside this frame; hand the buffers back for reuse.
+  scratch_.reset();
 }
 
 void Stage::releaseTextures(Backend& backend) {

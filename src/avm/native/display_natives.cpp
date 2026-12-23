@@ -464,7 +464,8 @@ void DisplayBridge::install() {
   vm_.addNativeMethod(clip, "gotoAndPlay", movieclip_goto_and_play);
   vm_.addNativeMethod(clip, "gotoAndStop", movieclip_goto_and_stop);
 
-  stage_.setPlaceHook([this](DisplayObject& object) { onPlaced(object); });
+  stage_.setPlaceHook(
+      [this](DisplayObject& object, const swf::PlaceObjectTag&) { onPlaced(object); });
 
   // `root` lets scripts reach the main timeline before document classes exist.
   vm_.defineGlobal("root", wrap(&stage_.root()));

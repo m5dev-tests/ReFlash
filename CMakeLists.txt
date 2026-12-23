@@ -28,6 +28,8 @@ endif()
 
 add_library(reflash_core STATIC
   src/core/player.cpp
+  src/avm/avm1/action.cpp
+  src/avm/avm1/clip.cpp
   src/swf/stream.cpp
   src/swf/tags.cpp
   src/swf/reader.cpp
@@ -38,9 +40,11 @@ add_library(reflash_core STATIC
   src/render/text.cpp
   src/media/image.cpp
   src/render/surface.cpp
+  src/render/filter.cpp
   src/render/rasterizer.cpp
   src/render/sw/backend_sw.cpp
   src/swf/display_tags.cpp
+  src/swf/action_tags.cpp
   src/render/displaylist.cpp
   src/avm/native/display_natives.cpp
   src/avm/native/bitmap_natives.cpp
@@ -117,3 +121,11 @@ add_test(NAME bitmaps COMMAND test_bitmaps)
 add_executable(test_text tests/test_text.cpp)
 target_link_libraries(test_text PRIVATE reflash_core reflash_warnings)
 add_test(NAME text COMMAND test_text)
+
+add_executable(test_filters tests/test_filters.cpp)
+target_link_libraries(test_filters PRIVATE reflash_core reflash_warnings)
+add_test(NAME filters COMMAND test_filters)
+
+add_executable(test_avm1 tests/test_avm1.cpp)
+target_link_libraries(test_avm1 PRIVATE reflash_core reflash_warnings)
+add_test(NAME avm1 COMMAND test_avm1)
