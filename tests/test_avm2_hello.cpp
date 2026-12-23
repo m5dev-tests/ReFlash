@@ -963,6 +963,13 @@ void testDoAbc2Tag() {
   CHECK(diagnostic.message.find("DoABC") != std::string::npos);
 }
 
+int g_custom_calls = 0;
+
+Atom custom_native(reflash::avm2::MethodEnv*, int, Atom*) {
+  ++g_custom_calls;
+  return Atom::makeInt(7);
+}
+
 void testVmHelpersAndGc() {
   AbcBuilder builder;
   Code code;
@@ -985,13 +992,9 @@ void testVmHelpersAndGc() {
   vm.collectGarbage();
   (void)reflash::defaultHeap().objectCount();  // must not crash
 
-  // Natives can be replaced and are reachable by name.
-  int calls = 0;
-  vm.defineNative("custom", [&calls](std::span<const Atom>, Atom, Vm&) {
-    ++calls;
-    return Atom::makeInt(7);
-  });
-  CHECK(calls == 0);
+  // Natives use the unified (MethodEnv*, argc, argv) convention.
+  vm.defineNative("custom", custom_native);
+  CHECK(g_custom_calls == 0);
 
   CHECK(reflash::avm2::atomToString(Atom::makeInt(-3)) == "-3");
   CHECK(reflash::avm2::atomToString(Atom::makeDouble(2.5)) == "2.5");

@@ -37,6 +37,14 @@ add_library(reflash_core STATIC
   src/swf/abc.cpp
   src/avm/avm2/verify.cpp
   src/avm/avm2/interp.cpp
+  src/core/traits.cpp
+  src/core/scriptobject.cpp
+  src/avm/native/natives.cpp
+  src/avm/native/object_natives.cpp
+  src/avm/native/array_natives.cpp
+  src/avm/native/string_natives.cpp
+  src/avm/native/math_natives.cpp
+  src/avm/native/date_natives.cpp
 )
 
 target_include_directories(reflash_core PUBLIC
@@ -72,3 +80,7 @@ add_test(NAME render_sw COMMAND test_render_sw)
 add_executable(test_avm2_hello tests/test_avm2_hello.cpp)
 target_link_libraries(test_avm2_hello PRIVATE reflash_core reflash_warnings)
 add_test(NAME avm2_hello COMMAND test_avm2_hello)
+
+add_executable(test_avm2_natives tests/test_avm2_natives.cpp)
+target_link_libraries(test_avm2_natives PRIVATE reflash_core reflash_warnings)
+add_test(NAME avm2_natives COMMAND test_avm2_natives)

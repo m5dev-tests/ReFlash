@@ -10,6 +10,21 @@ namespace {
 constexpr std::uint32_t kUnvisited = 0xFFFFFFFFu;
 constexpr std::uint32_t kMaxArgCount = 0xFFFFu;
 
+/// Opcodes whose single u30 operand is an argument count; the IR keeps that
+/// count in `aux` so every call-like instruction reads it from one place.
+bool countLivesInAux(std::uint16_t raw) {
+  switch (static_cast<Op>(raw)) {
+    case Op::Call:
+    case Op::Construct:
+    case Op::ConstructSuper:
+    case Op::NewArray:
+    case Op::NewObject:
+      return true;
+    default:
+      return false;
+  }
+}
+
 class Verifier {
  public:
   Verifier(const swf::AbcFile& abc, const swf::MethodBody& body, swf::Diagnostic* diagnostic)
@@ -29,6 +44,9 @@ class Verifier {
       return std::nullopt;
     }
     if (!resolveBranches()) {
+      return std::nullopt;
+    }
+    if (!resolveSwitches()) {
       return std::nullopt;
     }
     if (!convertExceptions()) {
@@ -149,7 +167,15 @@ class Verifier {
               insn.operand = abc_.uintegers[value];
               break;
             default:
-              insn.operand = value;
+              if (countLivesInAux(raw)) {
+                if (value > kMaxArgCount) {
+                  return fail(std::string{info->name} + ": argument count does not fit the IR", start);
+                }
+                insn.aux = static_cast<std::uint16_t>(value);
+                insn.operand = 0;
+              } else {
+                insn.operand = value;
+              }
               break;
           }
           break;
@@ -181,6 +207,42 @@ class Verifier {
           }
           insn.operand = first;
           insn.aux = static_cast<std::uint16_t>(second);
+          break;
+        }
+
+        case OperandKind::LookupSwitch: {
+          if (pc + 3 > code.size()) {
+            return fail("lookupswitch: truncated default offset", start);
+          }
+          const auto readS24At = [&code](std::size_t at) {
+            const std::uint32_t bits = static_cast<std::uint32_t>(code[at]) |
+                                       (static_cast<std::uint32_t>(code[at + 1]) << 8) |
+                                       (static_cast<std::uint32_t>(code[at + 2]) << 16);
+            return (bits & 0x800000u) != 0 ? static_cast<std::int32_t>(bits | 0xFF000000u)
+                                           : static_cast<std::int32_t>(bits);
+          };
+          PendingSwitch pending;
+          pending.insn = static_cast<std::uint32_t>(result_.insns.size());
+          pending.start = static_cast<std::uint32_t>(start);
+          pending.deltas.push_back(readS24At(pc));
+          pc += 3;
+          std::uint32_t case_count = 0;
+          if (!readU30At(pc, case_count)) {
+            return fail("lookupswitch: truncated case count", start);
+          }
+          if (case_count > kMaxArgCount) {
+            return fail("lookupswitch: case count does not fit the IR", start);
+          }
+          if (case_count > (code.size() - pc) / 3) {
+            return fail("lookupswitch: case count out of range", start);
+          }
+          pending.deltas.reserve(case_count + 1);
+          for (std::uint32_t i = 0; i < case_count; ++i) {
+            pending.deltas.push_back(readS24At(pc));
+            pc += 3;
+          }
+          insn.aux = static_cast<std::uint16_t>(case_count);
+          pending_switches_.push_back(pending);
           break;
         }
 
@@ -219,6 +281,13 @@ class Verifier {
                       body_.local_count);
         return failAtInsn(buffer, i);
       }
+      if (insn.op == toRaw(Op::HasNext2) && insn.aux >= body_.local_count) {
+        char buffer[128];
+        std::snprintf(buffer, sizeof(buffer),
+                      "hasnext2: index register %u is out of range (local_count is %u)",
+                      insn.aux, body_.local_count);
+        return failAtInsn(buffer, i);
+      }
     }
     return true;
   }
@@ -246,6 +315,28 @@ class Verifier {
         return failAtInsn(buffer, i);
       }
       insn.operand = result_.byte_to_insn[target_byte];
+    }
+    return true;
+  }
+
+  bool resolveSwitches() {
+    for (const auto& pending : pending_switches_) {
+      const auto base = static_cast<std::uint32_t>(result_.switch_targets.size());
+      for (const auto delta : pending.deltas) {
+        const auto target =
+            static_cast<std::int64_t>(pending.start) + static_cast<std::int64_t>(delta);
+        if (target < 0 || target >= static_cast<std::int64_t>(body_.code.size()) ||
+            result_.byte_to_insn[static_cast<std::size_t>(target)] == kInvalidInsn) {
+          char buffer[128];
+          std::snprintf(buffer, sizeof(buffer),
+                        "lookupswitch: target %lld is not an instruction boundary",
+                        static_cast<long long>(target));
+          return failAtInsn(buffer, pending.insn);
+        }
+        result_.switch_targets.push_back(
+            result_.byte_to_insn[static_cast<std::size_t>(target)]);
+      }
+      result_.insns[pending.insn].operand = base;
     }
     return true;
   }
@@ -346,6 +437,19 @@ class Verifier {
         return true;
       };
 
+      if (insn.op == toRaw(Op::LookupSwitch)) {
+        const auto base = insn.operand;
+        for (std::uint32_t i = 0; i <= static_cast<std::uint32_t>(insn.aux); ++i) {
+          if (base + i >= result_.switch_targets.size()) {
+            return failAtInsn("lookupswitch: missing case target", index);
+          }
+          if (!trySeed(result_.switch_targets[base + i])) {
+            return false;
+          }
+        }
+        continue;  // a switch never falls through
+      }
+
       if (isBranch(insn.op)) {
         if (!trySeed(insn.operand)) {
           return false;
@@ -367,8 +471,15 @@ class Verifier {
   const swf::AbcFile& abc_;
   const swf::MethodBody& body_;
   swf::Diagnostic* diagnostic_{nullptr};
+  struct PendingSwitch {
+    std::uint32_t insn{0};
+    std::uint32_t start{0};  // selector base is the instruction itself
+    std::vector<std::int32_t> deltas;
+  };
+
   VerifiedMethod result_{};
   std::vector<std::size_t> ends_;
+  std::vector<PendingSwitch> pending_switches_;
 };
 
 }  // namespace

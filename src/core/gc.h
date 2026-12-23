@@ -10,11 +10,19 @@
 namespace reflash {
 
 enum class GcKind : std::uint8_t {
-  Object = 0,
+  Object = 0,   ///< plain/instance ScriptObject
   Double = 1,
   String = 2,
-  Binding = 3,
+  Closure = 3,  ///< MethodClosure
+  Array = 4,    ///< ArrayObject
+  Class = 5,    ///< ClassObject
 };
+
+/// True for kinds that are ScriptObject subclasses (usable as objects).
+constexpr bool isScriptObjectKind(GcKind kind) {
+  return kind == GcKind::Object || kind == GcKind::Closure || kind == GcKind::Array ||
+         kind == GcKind::Class;
+}
 
 /// Base for every heap-managed value. Atoms hold tagged pointers to these, and
 /// the tag relies on the objects being at least 8-byte aligned, which the

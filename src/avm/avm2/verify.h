@@ -32,6 +32,8 @@ struct VerifiedMethod {
   /// Instruction index -> byte offset (for diagnostics).
   std::vector<std::uint32_t> insn_to_byte;
   std::vector<VerifiedException> exceptions;
+  /// Flat table behind lookupswitch: [default, case0..caseN-1] per switch.
+  std::vector<std::uint32_t> switch_targets;
   /// Operand stack depth on entry to each instruction (kInvalidInsn if unreachable).
   std::vector<std::uint32_t> entry_depth;
   std::uint32_t max_depth{0};
