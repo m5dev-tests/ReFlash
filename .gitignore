@@ -1,10 +1,61 @@
+# Build directories
 build/
-build_wasm/
-build_native/
+build*/
+cmake-build-*/
+out/
+install/
+_static/
+
+# CMake artifacts
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Makefile
+*.cmake
+!CMakeLists.txt
+!cmake/*.cmake
+
+# Ninja
+.ninja_deps
+.ninja_log
+build.ninja
+rules.ninja
+
+# Compiled objects and binaries
 *.o
+*.obj
+*.lo
 *.a
+*.lib
 *.so
-node_modules/
-build_wasm/
-build_native/
-build/
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.out
+*.pdb
+*.ilk
+*.exp
+*.dSYM/
+
+# Dependency and cache files
+*.d
+*.cache/
+.cache/
+ccache/
+compile_commands.json
+
+# VSCode
+.vscode/
+*.code-workspace
+
+# Editors and OS noise
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Agent workspace memory (local only)
+.openhands/
