@@ -83,15 +83,15 @@ RunResult runActions(const std::vector<std::uint8_t>& actions, const std::string
   return result;
 }
 
-/// ActionCallFunction pops (count, name, args...), so the stack is
-/// pushed as args..., name, count.
+/// ActionCallFunction pops (name, count, args...), so the stack is
+/// pushed as args..., count, name.
 void appendCallFunction(std::vector<std::uint8_t>& actions, const std::string& name,
                         const std::vector<std::vector<std::uint8_t>>& args) {
   for (const auto& arg : args) {
     appendTags(actions, arg);
   }
-  appendTags(actions, actionPushStrings({name}));
   appendTags(actions, actionPushInts({static_cast<std::int32_t>(args.size())}));
+  appendTags(actions, actionPushStrings({name}));
   appendTags(actions, actionSimple(0x3D));  // CallFunction
 }
 
@@ -134,10 +134,10 @@ void appendTraceData(std::vector<std::uint8_t>& actions, const std::string& key,
 
 /// `so.<method>()`
 void appendCallSharedObjectMethod(std::vector<std::uint8_t>& actions, const std::string& method) {
+  appendTags(actions, actionPushInts({0}));
   appendTags(actions, actionPushStrings({"so"}));
   appendTags(actions, actionSimple(0x1C));
   appendTags(actions, actionPushStrings({method}));
-  appendTags(actions, actionPushInts({0}));
   appendTags(actions, actionSimple(0x52));  // CallMethod
 }
 

@@ -11,6 +11,7 @@
 #include "swf/filter.h"
 #include "swf/cxform.h"
 #include "swf/shape.h"
+#include "swf/sound_tags.h"
 #include "swf/tags.h"
 #include "swf/types.h"
 
@@ -65,12 +66,13 @@ struct RemoveObjectTag {
 };
 
 /// One timeline control operation inside a frame.
-enum class ControlOpKind : std::uint8_t { Place, Remove };
+enum class ControlOpKind : std::uint8_t { Place, Remove, StartSound };
 
 struct ControlOp {
   ControlOpKind kind{ControlOpKind::Place};
   PlaceObjectTag place{};
   RemoveObjectTag remove{};
+  StartSoundTag start_sound{};
 };
 
 /// The control operations that belong to one frame, in tag order.
@@ -78,8 +80,10 @@ struct TimelineFrame {
   std::vector<ControlOp> ops;
   /// DoAction blocks attached to this frame, run after the ops are applied.
   std::vector<ActionCode> actions;
+  /// SoundStreamBlock bytes for this frame, when the movie streams audio.
+  std::optional<SoundStreamBlock> stream_block;
 
-  bool empty() const noexcept { return ops.empty() && actions.empty(); }
+  bool empty() const noexcept { return ops.empty() && actions.empty() && !stream_block; }
 };
 
 struct FrameLabelTag {

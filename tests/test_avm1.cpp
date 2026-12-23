@@ -252,10 +252,10 @@ void testInterpreterFunction() {
   std::vector<std::uint8_t> actions;
   appendTags(actions, actionDefineFunction("add", {"a", "b"}, body));
   appendTags(actions, actionSimple(0x17));  // Pop the function value
-  // Stack for CallFunction: arg1, arg2, name, numArgs.
+  // Stack for CallFunction: arg1, arg2, numArgs, name.
   appendTags(actions, actionPushInts({2, 3}));
-  appendTags(actions, actionPushStrings({"add"}));
   appendTags(actions, actionPushInts({2}));
+  appendTags(actions, actionPushStrings({"add"}));
   appendTags(actions, actionSimple(0x3D));  // CallFunction
   appendTags(actions, actionSimple(0x26));  // Trace (pops the result)
 
@@ -288,10 +288,10 @@ void testInterpreterFunction2Registers() {
   std::vector<std::uint8_t> actions;
   appendTags(actions, actionDefineFunction2("double", {{1, "n"}}, 2, 0x0000, body));
   appendTags(actions, actionSimple(0x17));  // Pop the function value
-  // Stack for CallFunction: arg1, name, numArgs.
+  // Stack for CallFunction: arg1, numArgs, name.
   appendTags(actions, actionPushInts({20}));
-  appendTags(actions, actionPushStrings({"double"}));
   appendTags(actions, actionPushInts({1}));
+  appendTags(actions, actionPushStrings({"double"}));
   appendTags(actions, actionSimple(0x3D));  // CallFunction
   appendTags(actions, actionSimple(0x26));  // Trace
 
@@ -355,11 +355,11 @@ void testRuntimeStopsTimeline() {
   place_spec.depth = 1;
   place_spec.character_id = 2;
   appendTags(tags, tagPlaceObject2(place_spec));
-  // CallMethod: object (_root), name ("stop"), then the arg count.
-  std::vector<std::uint8_t> actions = actionPushStrings({"_root"});
+  // CallMethod: arg count, object (_root), then the method name.
+  std::vector<std::uint8_t> actions = actionPushInts({0});
+  appendTags(actions, actionPushStrings({"_root"}));
   appendTags(actions, actionSimple(0x1C));  // GetVariable
   appendTags(actions, actionPushStrings({"stop"}));
-  appendTags(actions, actionPushInts({0}));
   appendTags(actions, actionSimple(0x52));  // CallMethod
   appendTags(tags, tagDoAction(actions));
   appendTags(tags, tagShowFrame());
@@ -439,12 +439,12 @@ void testRuntimeInterval() {
   std::vector<std::uint8_t> actions;
   appendTags(actions, actionDefineFunction("tick", {}, callback_body));
   appendTags(actions, actionSimple(0x17));  // Pop the defined function
-  // CallFunction: callback, interval, name, numArgs.
+  // CallFunction: callback, interval, numArgs, name.
   appendTags(actions, actionPushStrings({"tick"}));
   appendTags(actions, actionSimple(0x1C));  // GetVariable
   appendTags(actions, actionPushInts({100}));
-  appendTags(actions, actionPushStrings({"setInterval"}));
   appendTags(actions, actionPushInts({2}));
+  appendTags(actions, actionPushStrings({"setInterval"}));
   appendTags(actions, actionSimple(0x3D));  // CallFunction
 
   auto tags = tagDoAction(actions);

@@ -218,10 +218,10 @@ void testKeyObjectAndMouseCoordinates() {
   // _root.onKeyDown = function() { trace(Key.isDown(65)) }
   std::vector<std::uint8_t> body;
   appendTags(body, actionPushInts({65}));
+  appendTags(body, actionPushInts({1}));
   appendTags(body, actionPushStrings({"Key"}));
   appendTags(body, actionSimple(0x1C));  // GetVariable
   appendTags(body, actionPushStrings({"isDown"}));
-  appendTags(body, actionPushInts({1}));
   appendTags(body, actionSimple(0x52));  // CallMethod
   appendTags(body, actionSimple(0x26));  // Trace
   appendTags(script, actionPushStrings({"_root"}));
@@ -230,13 +230,13 @@ void testKeyObjectAndMouseCoordinates() {
   appendTags(script, actionDefineFunction("", {}, body));
   appendTags(script, actionSimple(0x4F));  // SetMember
 
-  // Key.addListener(_root)
+  // Key.addListener(_root): argument, arg count, object, then the name.
   appendTags(script, actionPushStrings({"_root"}));
   appendTags(script, actionSimple(0x1C));
+  appendTags(script, actionPushInts({1}));
   appendTags(script, actionPushStrings({"Key"}));
   appendTags(script, actionSimple(0x1C));
   appendTags(script, actionPushStrings({"addListener"}));
-  appendTags(script, actionPushInts({1}));
   appendTags(script, actionSimple(0x52));  // CallMethod
 
   // trace(_root._xmouse)

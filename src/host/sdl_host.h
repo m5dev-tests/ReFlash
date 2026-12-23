@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "avm/avm1/clip.h"
+#include "media/audio.h"
 #include "render/displaylist.h"
 #include "render/sw/backend_sw.h"
 #include "swf/reader.h"
@@ -38,6 +39,13 @@ struct Options {
   bool trace = true;
   /// SDL video driver override (e.g. "dummy" for headless runs).
   std::string video_driver;
+  /// Open an SDL audio device and play the movie's sounds.
+  bool audio = true;
+  /// Write every rendered frame as frame_0001.ppm ... into this directory.
+  std::optional<std::filesystem::path> dump_frames;
+  /// Mix exactly one frame's worth of audio per tick into this WAV file, so
+  /// the recording stays in sync with the video even when running headless.
+  std::optional<std::filesystem::path> record_wav;
 };
 
 /// An SDL2 window that plays a SWF: it owns the movie, the AVM1 runtime and
@@ -63,6 +71,13 @@ class SdlHost {
   /// Advances exactly one frame (used by the step key and by tests).
   void step();
 
+  /// Mixer fed by the runtime; also the source for WAV recording.
+  audio::AudioMixer& mixer() noexcept { return mixer_; }
+  /// Interleaved stereo frames pulled from the mixer so far.
+  std::size_t audioFramesPulled() const noexcept { return audio_frames_pulled_; }
+  /// Frames written by --dump-frames.
+  std::size_t framesDumped() const noexcept { return frames_dumped_; }
+
   Stage& stage() { return *stage_; }
   avm1::Runtime& runtime() { return *runtime_; }
   const Options& options() const noexcept { return options_; }
@@ -73,6 +88,13 @@ class SdlHost {
  private:
   void handleEvent(const void* sdl_event);
   void present();
+  /// Opens the SDL audio device (skipped when recording or with --no-audio).
+  bool openAudio(std::string* error);
+  /// Mixes the audio that belongs to the frame just advanced.
+  void pullAudio();
+  /// Writes the current stage surface as a binary PPM.
+  bool dumpFrame();
+  void closeAudio();
   void updateTitle();
   bool windowPointToStage(int window_x, int window_y, double* stage_x,
                           double* stage_y) const;
@@ -97,6 +119,17 @@ class SdlHost {
   bool dragging_{false};
   BackendSW backend_;
   std::size_t frames_advanced_{0};
+
+  audio::AudioMixer mixer_;
+  /// SDL_AudioDeviceID (Uint32); kept opaque so SDL stays out of this header.
+  std::uint32_t audio_device_{0};
+  std::optional<audio::WavWriter> wav_;
+  /// Exact samples per tick; fractional so 24/30 fps stay in sync over time.
+  double samples_per_frame_{0.0};
+  std::size_t audio_frames_pulled_{0};
+  std::vector<float> audio_buffer_;
+  std::size_t frames_dumped_{0};
+  bool audio_failed_{false};
 };
 
 }  // namespace reflash::host

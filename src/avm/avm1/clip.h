@@ -14,6 +14,7 @@
 
 #include "avm/avm1/action.h"
 #include "core/atom.h"
+#include "media/audio.h"
 #include "core/name.h"
 #include "core/scriptobject.h"
 #include "render/displaylist.h"
@@ -223,6 +224,40 @@ class Runtime : public FrameScriptSink {
   /// Creates a MovieClipLoader instance (loadClip/addListener/removeListener).
   Atom makeMovieClipLoader();
 
+  // --- audio ----------------------------------------------------------------
+
+  /// Mixer that receives StartSound tags, button sounds and `Sound` objects.
+  /// Without one the runtime stays silent but still parses the tags.
+  void setAudioMixer(audio::AudioMixer* mixer) noexcept { mixer_ = mixer; }
+  audio::AudioMixer* audioMixer() const noexcept { return mixer_; }
+
+  /// Creates a `new Sound([target])` instance.
+  Atom makeSoundObject(Atom target);
+
+  /// Fires `onSoundComplete` on Sound objects whose channel reached its end.
+  void processAudio();
+
+  /// StopSounds (0x09) and `stopAllSounds()`.
+  void stopAllSounds();
+
+  /// Plays sound character `id` of `clip`'s movie with a SOUNDINFO record.
+  /// Returns the mixer channel, or 0 when nothing was started.
+  std::uint64_t playSoundCharacter(CharacterId id, DisplayObject* clip,
+                                   const swf::SoundInfo& info, float volume = 1.0f,
+                                   float pan = 0.0f);
+
+  /// The movie whose timeline `clip` belongs to (loaded movies included).
+  const MovieDefinition* movieForClip(const DisplayObject* clip) const;
+
+  /// attachMovie: instantiates the exported symbol `export_name` below
+  /// `parent`, shows its frame 1 and runs its scripts.
+  Atom attachMovie(DisplayObject& parent, std::string_view export_name,
+                   std::string instance_name, std::int32_t depth);
+  /// createEmptyMovieClip: a script-owned clip with an empty timeline.
+  Atom createEmptyMovieClip(DisplayObject& parent, std::string name, std::int32_t depth);
+  /// removeMovieClip: detaches `clip` from its parent.
+  void removeMovieClip(DisplayObject& clip);
+
   /// Fires `event` on every listener registered with `loader`.
   void fireLoaderEvent(Atom loader, std::string_view event, DisplayObject* target,
                        double loaded, double total, std::string_view error = {});
@@ -305,6 +340,23 @@ class Runtime : public FrameScriptSink {
   void runInitActions(DisplayObject& object, const swf::SpriteDefinition& sprite);
   void seedTextFields();
 
+  /// AVM1 `Sound` instance state. Natives capture a shared_ptr to it.
+  struct SoundHandle {
+    Atom object;
+    DisplayObject* target{nullptr};
+    const swf::DefineSound* attached{nullptr};
+    audio::AudioMixer::SoundPtr decoded;
+    std::uint64_t channel{0};
+    float volume{1.0f};
+    float pan{0.0f};
+  };
+
+  /// Resolves a sound character by id or by ExportAssets name.
+  const swf::DefineSound* resolveSound(DisplayObject* clip, Atom id) const;
+  /// Starts the StartSound tags and stream block that belong to `frame`.
+  void playFrameSounds(MovieClipObject& clip, const swf::TimelineFrame& frame);
+  void playButtonSound(ButtonObject& button, swf::ButtonSoundTrigger trigger);
+
   MovieDefinition* movie_{nullptr};
   Stage* stage_{nullptr};
   MovieClipObject* root_{nullptr};
@@ -332,6 +384,15 @@ class Runtime : public FrameScriptSink {
   };
 
   std::vector<std::unique_ptr<LoadedMovie>> loaded_movies_;
+  /// Movie that owns each loaded-movie root (the main movie is not stored here).
+  std::unordered_map<const DisplayObject*, const MovieDefinition*> clip_movies_;
+
+  audio::AudioMixer* mixer_{nullptr};
+  std::vector<std::shared_ptr<SoundHandle>> sound_handles_;
+  /// Timeline handed to createEmptyMovieClip instances.
+  std::vector<swf::TimelineFrame> empty_frames_;
+  /// Decoded SoundStreamBlocks, keyed by the frame that carries them.
+  std::unordered_map<const swf::TimelineFrame*, audio::AudioMixer::SoundPtr> stream_cache_;
   /// Clips that act as a movie root (loadMovie targets), so `_root` inside the
   /// loaded movie resolves to the clip instead of the main timeline.
   std::unordered_map<const DisplayObject*, DisplayObject*> movie_roots_;

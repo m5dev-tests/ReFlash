@@ -668,7 +668,9 @@ Result Machine::runLoop(std::size_t stop_depth) {
           }
           continue;
         case kToggleQuality:
+          continue;
         case kStopSounds:
+          runtime_.stopAllSounds();
           continue;
         case kAdd:
         case kAdd2:
@@ -999,10 +1001,10 @@ Result Machine::runLoop(std::size_t stop_depth) {
         }
         case kCallFunction:
         case kNewObject: {
-          // Stack: name, arg1..argN, numArgs (count on top).
-          Atom count_atom;
+          // Stack: arg1..argN, numArgs, name (name on top).
           Atom name;
-          if (!pop(count_atom) || !pop(name)) {
+          Atom count_atom;
+          if (!pop(name) || !pop(count_atom)) {
             return fail("CallFunction: stack underflow");
           }
           std::vector<Atom> args;
@@ -1128,10 +1130,11 @@ Result Machine::runLoop(std::size_t stop_depth) {
         }
         case kCallMethod:
         case kNewMethod: {
-          Atom count_atom;
+          // Stack: arg1..argN, numArgs, object, methodName (name on top).
           Atom name;
           Atom object;
-          if (!pop(count_atom) || !pop(name) || !pop(object)) {
+          Atom count_atom;
+          if (!pop(name) || !pop(object) || !pop(count_atom)) {
             return fail("CallMethod: stack underflow");
           }
           std::vector<Atom> args;

@@ -227,6 +227,24 @@ const swf::ButtonDefinition* CharacterDictionary::findButton(CharacterId id) con
   return found != buttons_.end() ? &found->second : nullptr;
 }
 
+void CharacterDictionary::addSound(swf::DefineSound sound) {
+  sounds_.insert_or_assign(sound.sound_id, std::move(sound));
+}
+
+void CharacterDictionary::addButtonSound(swf::ButtonSoundTag sounds) {
+  button_sounds_.insert_or_assign(sounds.button_id, std::move(sounds));
+}
+
+const swf::DefineSound* CharacterDictionary::findSound(CharacterId id) const {
+  const auto found = sounds_.find(id);
+  return found != sounds_.end() ? &found->second : nullptr;
+}
+
+const swf::ButtonSoundTag* CharacterDictionary::findButtonSound(CharacterId id) const {
+  const auto found = button_sounds_.find(id);
+  return found != button_sounds_.end() ? &found->second : nullptr;
+}
+
 const swf::DecodedBitmap* CharacterDictionary::findBitmapInfo(CharacterId id) const {
   const auto found = bitmaps_.find(id);
   return found != bitmaps_.end() ? &found->second : nullptr;
@@ -568,10 +586,16 @@ void MovieClipObject::resetTimeline() {
 
 void MovieClipObject::applyOps(const swf::TimelineFrame& ops) {
   for (const auto& op : ops.ops) {
-    if (op.kind == swf::ControlOpKind::Remove) {
-      applyRemove(op.remove);
-    } else {
-      applyPlace(op.place);
+    switch (op.kind) {
+      case swf::ControlOpKind::Remove:
+        applyRemove(op.remove);
+        break;
+      case swf::ControlOpKind::StartSound:
+        // Sounds are started by the AVM1 runtime, which owns the mixer.
+        break;
+      case swf::ControlOpKind::Place:
+        applyPlace(op.place);
+        break;
     }
   }
 }
@@ -1050,6 +1074,61 @@ std::optional<MovieDefinition> buildMovieDefinition(std::span<const std::uint8_t
           break;
         }
         movie.characters.addButton(std::move(*button));
+        break;
+      }
+      case swf::TagCode::DefineSound: {
+        swf::Diagnostic sound_diagnostic;
+        auto sound = swf::parseDefineSound(payload, &sound_diagnostic);
+        if (!sound) {
+          movie.skipped_characters.push_back(std::move(sound_diagnostic));
+          break;
+        }
+        movie.characters.addSound(std::move(*sound));
+        break;
+      }
+      case swf::TagCode::DefineButtonSound: {
+        swf::Diagnostic button_sound_diagnostic;
+        auto sounds = swf::parseDefineButtonSound(payload, &button_sound_diagnostic);
+        if (!sounds) {
+          movie.skipped_characters.push_back(std::move(button_sound_diagnostic));
+          break;
+        }
+        movie.characters.addButtonSound(std::move(*sounds));
+        break;
+      }
+      case swf::TagCode::SoundStreamHead:
+      case swf::TagCode::SoundStreamHead2: {
+        swf::Diagnostic head_diagnostic;
+        auto head = swf::parseSoundStreamHead(tag->code, payload, &head_diagnostic);
+        if (!head) {
+          movie.skipped_characters.push_back(std::move(head_diagnostic));
+          break;
+        }
+        movie.stream_head = std::move(*head);
+        break;
+      }
+      case swf::TagCode::SoundStreamBlock: {
+        current.stream_block = swf::parseSoundStreamBlock(payload);
+        break;
+      }
+      case swf::TagCode::StartSound: {
+        swf::Diagnostic start_diagnostic;
+        auto start = swf::parseStartSound(payload, &start_diagnostic);
+        if (!start) {
+          movie.skipped_characters.push_back(std::move(start_diagnostic));
+          break;
+        }
+        swf::ControlOp op;
+        op.kind = swf::ControlOpKind::StartSound;
+        op.start_sound = std::move(*start);
+        current.ops.push_back(std::move(op));
+        break;
+      }
+      case swf::TagCode::StartSound2: {
+        // StartSound2 addresses a sound by class name; without an AS3 class
+        // registry the clip cannot be resolved, so record and skip it.
+        movie.skipped_characters.push_back(
+            swf::Diagnostic{"StartSound2 is not supported", 0});
         break;
       }
       case swf::TagCode::DefineSprite: {

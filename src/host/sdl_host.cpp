@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <system_error>
 #include <thread>
 
 #include "avm/avm1/clip.h"
@@ -67,6 +69,10 @@ int avm1KeyCode(SDL_Keycode key) {
 SdlHost::SdlHost(Options options) : options_(std::move(options)) {}
 
 SdlHost::~SdlHost() {
+  closeAudio();
+  if (wav_.has_value()) {
+    (void)wav_->close();
+  }
   if (texture_ != nullptr) {
     SDL_DestroyTexture(texture_);
   }
@@ -114,6 +120,7 @@ bool SdlHost::open(std::string* error) {
   stage_ = std::make_unique<Stage>(*movie_);
   runtime_ = std::make_unique<avm1::Runtime>(*movie_, *stage_);
   runtime_->setMovieIdentity(options_.movie.string());
+  runtime_->setAudioMixer(&mixer_);
   if (options_.trace) {
     runtime_->setTraceSink([](std::string_view line) {
       std::fwrite(line.data(), 1, line.size(), stdout);
@@ -156,9 +163,78 @@ bool SdlHost::open(std::string* error) {
   }
   SDL_SetTextureBlendMode(texture_, SDL_BLENDMODE_NONE);
   SDL_StartTextInput();
+
+  const double fps = options_.frame_rate > 0.0
+                         ? options_.frame_rate
+                         : std::max(1.0, static_cast<double>(movie_->frame_rate));
+  samples_per_frame_ = static_cast<double>(audio::kSampleRate) / fps;
+
+  if (options_.record_wav.has_value()) {
+    // Recording pulls the audio itself, frame by frame, so the device stays
+    // closed: that keeps the file exactly in sync with the dumped frames.
+    std::error_code ec;
+    const auto parent = options_.record_wav->parent_path();
+    if (!parent.empty()) {
+      std::filesystem::create_directories(parent, ec);
+    }
+    wav_.emplace();
+    if (!wav_->open(options_.record_wav->string())) {
+      return fail("cannot write '" + options_.record_wav->string() + "'");
+    }
+  } else if (!openAudio(nullptr)) {
+    audio_failed_ = true;
+  }
+
+  if (options_.dump_frames.has_value()) {
+    std::error_code ec;
+    std::filesystem::create_directories(*options_.dump_frames, ec);
+    if (!std::filesystem::is_directory(*options_.dump_frames)) {
+      return fail("cannot create '" + options_.dump_frames->string() + "'");
+    }
+  }
+
   paused_ = options_.paused;
   updateTitle();
   return true;
+}
+
+bool SdlHost::openAudio(std::string* error) {
+  if (!options_.audio || options_.record_wav.has_value()) {
+    return true;
+  }
+  SDL_AudioSpec want{};
+  SDL_AudioSpec have{};
+  want.freq = audio::kSampleRate;
+  want.format = AUDIO_F32SYS;
+  want.channels = audio::kChannels;
+  want.samples = 1024;
+  want.callback = nullptr;  // queue API: the host pushes one frame at a time
+  audio_device_ = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+  if (audio_device_ == 0) {
+    if (error != nullptr) {
+      *error = std::string{"SDL_OpenAudioDevice failed: "} + SDL_GetError();
+    }
+    return false;
+  }
+  if (have.format != AUDIO_F32SYS || have.channels != audio::kChannels ||
+      have.freq != audio::kSampleRate) {
+    // Rather than resample by hand, play silence than out-of-sync audio.
+    SDL_CloseAudioDevice(audio_device_);
+    audio_device_ = 0;
+    if (error != nullptr) {
+      *error = "audio device does not support 44.1 kHz float stereo";
+    }
+    return false;
+  }
+  SDL_PauseAudioDevice(audio_device_, 0);
+  return true;
+}
+
+void SdlHost::closeAudio() {
+  if (audio_device_ != 0) {
+    SDL_CloseAudioDevice(audio_device_);
+    audio_device_ = 0;
+  }
 }
 
 void SdlHost::updateTitle() {
@@ -277,6 +353,83 @@ void SdlHost::present() {
 void SdlHost::step() {
   stage_->advanceFrame();
   ++frames_advanced_;
+  pullAudio();
+  runtime_->processAudio();
+  if (options_.dump_frames.has_value()) {
+    (void)dumpFrame();
+  }
+}
+
+void SdlHost::pullAudio() {
+  if (samples_per_frame_ <= 0.0) {
+    return;
+  }
+  // Round the running total instead of each step, so 24 fps does not drift.
+  const auto target = static_cast<std::size_t>(
+      std::llround(static_cast<double>(frames_advanced_) * samples_per_frame_));
+  if (target <= audio_frames_pulled_) {
+    return;
+  }
+  const std::size_t frames = target - audio_frames_pulled_;
+  audio_buffer_.resize(frames * audio::kChannels);
+  mixer_.mix(audio_buffer_.data(), frames);
+  audio_frames_pulled_ = target;
+
+  if (wav_.has_value()) {
+    (void)wav_->append(audio_buffer_.data(), frames);
+  }
+  if (audio_device_ != 0) {
+    SDL_QueueAudio(audio_device_, audio_buffer_.data(),
+                   static_cast<Uint32>(audio_buffer_.size() * sizeof(float)));
+  }
+}
+
+bool SdlHost::dumpFrame() {
+  stage_->render(backend_);
+  const Surface& surface = stage_->surface();
+  const auto width = surface.width();
+  const auto height = surface.height();
+  if (width <= 0 || height <= 0) {
+    return false;
+  }
+  char name[32];
+  std::snprintf(name, sizeof(name), "frame_%04zu.ppm", frames_dumped_ + 1);
+  const auto path = *options_.dump_frames / name;
+  std::FILE* file = std::fopen(path.string().c_str(), "wb");
+  if (file == nullptr) {
+    return false;
+  }
+  std::fprintf(file, "P6\n%d %d\n255\n", width, height);
+  std::vector<std::uint8_t> row(static_cast<std::size_t>(width) * 3);
+  const auto* pixels = surface.data();
+  const auto stride = surface.stride();
+  bool ok = true;
+  for (int y = 0; y < height && ok; ++y) {
+    const auto* line = pixels + static_cast<std::size_t>(y) * stride;
+    for (int x = 0; x < width; ++x) {
+      const std::uint32_t pixel = line[x];
+      // The surface is premultiplied 0xAABBGGRR; PPM wants straight RGB.
+      const auto alpha = static_cast<std::uint32_t>((pixel >> 24) & 0xFFu);
+      const auto red = (pixel >> 0) & 0xFFu;
+      const auto green = (pixel >> 8) & 0xFFu;
+      const auto blue = (pixel >> 16) & 0xFFu;
+      const auto unpremultiply = [alpha](std::uint32_t value) {
+        if (alpha == 0) {
+          return std::uint32_t{0};
+        }
+        return std::min<std::uint32_t>(255u, value * 255u / alpha);
+      };
+      row[static_cast<std::size_t>(x) * 3] = static_cast<std::uint8_t>(unpremultiply(red));
+      row[static_cast<std::size_t>(x) * 3 + 1] = static_cast<std::uint8_t>(unpremultiply(green));
+      row[static_cast<std::size_t>(x) * 3 + 2] = static_cast<std::uint8_t>(unpremultiply(blue));
+    }
+    ok = std::fwrite(row.data(), 1, row.size(), file) == row.size();
+  }
+  ok = (std::fclose(file) == 0) && ok;
+  if (ok) {
+    ++frames_dumped_;
+  }
+  return ok;
 }
 
 int SdlHost::run() {

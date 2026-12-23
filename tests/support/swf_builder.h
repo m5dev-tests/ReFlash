@@ -656,6 +656,99 @@ inline std::vector<std::uint8_t> tagDoAbc2(std::string_view name,
   return tags;
 }
 
+// --- sound tag builders ----------------------------------------------------
+
+/// SOUNDINFO flags byte: bit 1 = InPoint, bit 2 = OutPoint, bit 3 = LoopCount.
+inline std::vector<std::uint8_t> soundInfoBytes(bool has_in_point, std::uint32_t in_point,
+                                                bool has_out_point, std::uint32_t out_point,
+                                                std::uint16_t loop_count) {
+  BitWriter writer;
+  const std::uint8_t flags = static_cast<std::uint8_t>((has_in_point ? 0x02u : 0u) |
+                                                      (has_out_point ? 0x04u : 0u) |
+                                                      (loop_count > 1 ? 0x08u : 0u));
+  writer.u8(flags);
+  if (has_in_point) {
+    writer.u32(in_point);
+  }
+  if (has_out_point) {
+    writer.u32(out_point);
+  }
+  if (loop_count > 1) {
+    writer.u16(loop_count);
+  }
+  return writer.data();
+}
+
+/// DefineSound (14) with the packed format/rate/size/type byte.
+inline std::vector<std::uint8_t> tagDefineSound(std::uint16_t sound_id, std::uint8_t format,
+                                                std::uint8_t rate_code, bool is_16_bit,
+                                                bool is_stereo, std::uint32_t sample_count,
+                                                const std::vector<std::uint8_t>& data) {
+  BitWriter writer;
+  writer.u16(sound_id);
+  writer.u8(static_cast<std::uint8_t>(((format & 0x0Fu) << 4) | ((rate_code & 0x03u) << 2) |
+                                      (is_16_bit ? 0x02u : 0u) | (is_stereo ? 0x01u : 0u)));
+  writer.u32(sample_count);
+  writer.append(data);
+  std::vector<std::uint8_t> tags;
+  appendTag(tags, swf::TagCode::DefineSound, writer.data());
+  return tags;
+}
+
+/// StartSound (15).
+inline std::vector<std::uint8_t> tagStartSound(std::uint16_t sound_id,
+                                               const std::vector<std::uint8_t>& info) {
+  BitWriter writer;
+  writer.u16(sound_id);
+  writer.append(info);
+  std::vector<std::uint8_t> tags;
+  appendTag(tags, swf::TagCode::StartSound, writer.data());
+  return tags;
+}
+
+/// DefineButtonSound (17); a sound id of 0 leaves that trigger empty.
+inline std::vector<std::uint8_t> tagDefineButtonSound(
+    std::uint16_t button_id,
+    const std::array<std::pair<std::uint16_t, std::vector<std::uint8_t>>, 4>& triggers) {
+  BitWriter writer;
+  writer.u16(button_id);
+  for (const auto& [sound_id, info] : triggers) {
+    writer.u16(sound_id);
+    if (sound_id != 0) {
+      writer.append(info);
+    }
+  }
+  std::vector<std::uint8_t> tags;
+  appendTag(tags, swf::TagCode::DefineButtonSound, writer.data());
+  return tags;
+}
+
+/// SoundStreamHead2 (45) for MP3 (latency seek) or PCM streams.
+inline std::vector<std::uint8_t> tagSoundStreamHead(std::uint8_t format,
+                                                    std::uint8_t playback_rate_code,
+                                                    std::uint8_t rate_code, bool is_16_bit,
+                                                    bool is_stereo, std::uint16_t sample_count,
+                                                    std::int16_t latency_seek = 0) {
+  BitWriter writer;
+  writer.u8(static_cast<std::uint8_t>(playback_rate_code << 2));
+  writer.u8(static_cast<std::uint8_t>(((format & 0x0Fu) << 4) | ((rate_code & 0x03u) << 2) |
+                                      (is_16_bit ? 0x02u : 0u) | (is_stereo ? 0x01u : 0u)));
+  writer.u16(sample_count);
+  if (format == 2) {
+    writer.u16(static_cast<std::uint16_t>(latency_seek));
+  }
+  std::vector<std::uint8_t> tags;
+  appendTag(tags, swf::TagCode::SoundStreamHead2, writer.data());
+  return tags;
+}
+
+/// SoundStreamBlock (19).
+inline std::vector<std::uint8_t> tagSoundStreamBlock(const std::vector<std::uint8_t>& data) {
+  std::vector<std::uint8_t> tags;
+  appendTag(tags, swf::TagCode::SoundStreamBlock, data);
+  return tags;
+}
+
 // --- AVM1 action builders --------------------------------------------------
 
 /// One action with no operand field (opcode only).

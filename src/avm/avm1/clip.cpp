@@ -97,6 +97,7 @@ bool ClipObject::trySetProperty(avm2::MethodEnv* env, StringId name, Atom value)
 Runtime::Runtime(MovieDefinition& movie, Stage& stage)
     : movie_(&movie), stage_(&stage), root_(&stage.root()) {
   setMovieIdentity(movie_identity_);
+  clip_movies_[root_] = movie_;
   buildGlobals();
 }
 
@@ -237,6 +238,18 @@ void Runtime::buildGlobals() {
                                                          std::span<const Atom>) {
                                      return runtime.makeMovieClipLoader();
                                    }));
+
+  // Sound: new Sound([targetClip]) binds later start() calls to that timeline.
+  setGlobal("Sound", FunctionObject::makeNative("Sound", [](Runtime& runtime, Atom,
+                                                            std::span<const Atom> args) {
+              return runtime.makeSoundObject(args.empty() ? Atom::undefined() : args[0]);
+            }));
+  setGlobal("stopAllSounds", FunctionObject::makeNative(
+                                 "stopAllSounds", [](Runtime& runtime, Atom,
+                                                     std::span<const Atom>) {
+                                   runtime.stopAllSounds();
+                                   return Atom::undefined();
+                                 }));
 
   // Key: isDown/getCode plus the onKeyDown/onKeyUp listener list.
   {
@@ -1022,6 +1035,7 @@ void Runtime::mouseMove(double x, double y) {
   if (hovered != hovered_button_) {
     if (hovered_button_ != nullptr && pressed_button_ == nullptr) {
       hovered_button_->setState(ButtonObject::State::Up);
+      playButtonSound(*hovered_button_, swf::ButtonSoundTrigger::OverToUp);
       runButtonConditions(*hovered_button_, kCondOverUpToIdle);
     }
     hovered_button_ = hovered;
@@ -1030,6 +1044,7 @@ void Runtime::mouseMove(double x, double y) {
                                     ? ButtonObject::State::Down
                                     : ButtonObject::State::Over);
       if (pressed_button_ == nullptr) {
+        playButtonSound(*hovered_button_, swf::ButtonSoundTrigger::UpToOver);
         runButtonConditions(*hovered_button_, kCondIdleToOverUp);
       }
     }
@@ -1044,6 +1059,7 @@ void Runtime::mouseDown() {
   if (button != nullptr) {
     pressed_button_ = button;
     button->setState(ButtonObject::State::Down);
+    playButtonSound(*button, swf::ButtonSoundTrigger::OverToDown);
     runButtonConditions(*button, kCondOverUpToOverDown);
   }
   for (const auto& entry : clip_actions_) {
@@ -1058,6 +1074,9 @@ void Runtime::mouseUp() {
     const bool inside = buttonAt(mouse_x_, mouse_y_) == button;
     button->setState(inside ? ButtonObject::State::Over : ButtonObject::State::Up);
     hovered_button_ = inside ? button : nullptr;
+    if (inside) {
+      playButtonSound(*button, swf::ButtonSoundTrigger::DownToOver);
+    }
     runButtonConditions(*button, inside ? kCondOverDownToOverUp : kCondOverDownToOutDown);
   }
   for (const auto& entry : clip_actions_) {
@@ -1228,8 +1247,12 @@ bool Runtime::loadMovieInto(DisplayObject& clip, std::string_view url) {
   for (const auto& actions : loaded->definition.init_actions) {
     (void)runScript(*target, actions);
   }
+  // Hooks first: adoptTimeline enters frame 1, which must already dispatch to
+  // this movie's place and frame-script sinks.
+  installHooksOn(*target);
   target->adoptTimeline(loaded->definition.characters, &loaded->definition.frames,
                         loaded->definition.frame_count, &loaded->definition.frame_labels);
+  clip_movies_[target] = &loaded->definition;
   // DoInitAction blocks of sprites are handled by dispatchPlacement, which uses
   // the clip's own dictionary from here on.
   loaded_movies_.push_back(std::move(loaded));
@@ -1538,18 +1561,39 @@ Atom Runtime::clipMethod(DisplayObject& clip, std::string_view name) {
       return Atom::undefined();
     });
   }
-  if (name == "duplicateMovieClip" || name == "removeMovieClip") {
-    // Dynamic instance creation is not modelled yet.
-    return bind(std::string{name}, [](Runtime& runtime, Atom, std::span<const Atom>) {
-      runtime.warn("duplicateMovieClip/removeMovieClip is not supported yet");
+  if (name == "duplicateMovieClip") {
+    return bind("duplicateMovieClip", [](Runtime& runtime, Atom, std::span<const Atom>) {
+      runtime.warn("duplicateMovieClip is not supported yet");
+      return Atom::undefined();
+    });
+  }
+  if (name == "removeMovieClip") {
+    return bind("removeMovieClip", [target](Runtime& runtime, Atom, std::span<const Atom>) {
+      runtime.removeMovieClip(*target);
       return Atom::undefined();
     });
   }
   if (name == "attachMovie") {
-    return bind("attachMovie", [](Runtime& runtime, Atom, std::span<const Atom>) {
-      runtime.warn("attachMovie is not supported yet");
-      return Atom::undefined();
-    });
+    return bind("attachMovie",
+                [target](Runtime& runtime, Atom, std::span<const Atom> args) -> Atom {
+                  if (args.size() < 2) {
+                    return Atom::undefined();
+                  }
+                  const std::string symbol = toString(args[0]);
+                  const std::string instance_name = toString(args[1]);
+                  const auto depth = args.size() > 2 ? args[2].toInt32() : 1;
+                  return runtime.attachMovie(*target, symbol, instance_name, depth);
+                });
+  }
+  if (name == "createEmptyMovieClip") {
+    return bind("createEmptyMovieClip",
+                [target](Runtime& runtime, Atom, std::span<const Atom> args) -> Atom {
+                  if (args.size() < 2) {
+                    return Atom::undefined();
+                  }
+                  return runtime.createEmptyMovieClip(*target, toString(args[0]),
+                                                      args[1].toInt32());
+                });
   }
   if (name == "loadMovie") {
     return bind("loadMovie", [target](Runtime& runtime, Atom, std::span<const Atom> args) {
@@ -1619,6 +1663,7 @@ Atom Runtime::clipMethod(DisplayObject& clip, std::string_view name) {
 }
 
 void Runtime::onFrameActions(MovieClipObject& clip, const swf::TimelineFrame& frame) {
+  playFrameSounds(clip, frame);
   runFrameActions(clip, frame);
   for (DisplayObject* listener : clip.frameListeners()) {
     if (listener != nullptr) {
@@ -1767,6 +1812,356 @@ void Runtime::stopInterval(std::uint32_t id) {
   intervals_.erase(std::remove_if(intervals_.begin(), intervals_.end(),
                                   [id](const Interval& interval) { return interval.id == id; }),
                    intervals_.end());
+}
+
+// --- dynamic clips -----------------------------------------------------------
+
+Atom Runtime::attachMovie(DisplayObject& parent, std::string_view export_name,
+                          std::string instance_name, std::int32_t depth) {
+  auto* container = dynamic_cast<DisplayObjectContainer*>(&parent);
+  if (container == nullptr) {
+    return Atom::undefined();
+  }
+  const MovieDefinition* movie = movieForClip(&parent);
+  const CharacterDictionary* dictionary =
+      parent.dictionary() != nullptr ? parent.dictionary() : &movie_->characters;
+
+  CharacterId character_id = 0;
+  if (movie != nullptr) {
+    for (const auto& [id, name] : movie->exports) {
+      if (name == export_name) {
+        character_id = id;
+        break;
+      }
+    }
+  }
+  if (character_id == 0) {
+    warn("attachMovie: no exported symbol named '" + std::string(export_name) + "'");
+    return Atom::undefined();
+  }
+  const swf::SpriteDefinition* sprite = dictionary->findSprite(character_id);
+  if (sprite == nullptr) {
+    warn("attachMovie: export '" + std::string(export_name) + "' is not a movie clip");
+    return Atom::undefined();
+  }
+
+  auto clip = std::make_unique<MovieClipObject>(character_id, *dictionary, *sprite);
+  clip->setName(std::move(instance_name));
+  clip->setDepth(static_cast<std::uint16_t>(std::clamp<std::int32_t>(depth, 1, 16384)));
+  clip->setPlaceHook(stage_->placeHookRef());
+  // Frame 1 is placed before the frame-script hook exists, so its DoAction
+  // blocks run exactly once, from startTimeline below (as at movie startup).
+  clip->enterFrame(1);
+  DisplayObject* raw = container->addChild(std::move(clip));
+  startTimeline(*raw);
+  return clipValue(*raw);
+}
+
+Atom Runtime::createEmptyMovieClip(DisplayObject& parent, std::string name, std::int32_t depth) {
+  auto* container = dynamic_cast<DisplayObjectContainer*>(&parent);
+  if (container == nullptr) {
+    return Atom::undefined();
+  }
+  const CharacterDictionary* dictionary =
+      parent.dictionary() != nullptr ? parent.dictionary() : &movie_->characters;
+  auto clip = std::make_unique<MovieClipObject>(*dictionary, &empty_frames_, 1, nullptr);
+  clip->setName(std::move(name));
+  clip->setDepth(static_cast<std::uint16_t>(std::clamp<std::int32_t>(depth, 1, 16384)));
+  clip->setFrameScriptHook(this);
+  clip->setPlaceHook(stage_->placeHookRef());
+  return clipValue(*container->addChild(std::move(clip)));
+}
+
+void Runtime::removeMovieClip(DisplayObject& clip) {
+  DisplayObject* parent = clip.parent();
+  if (parent == nullptr || !parent->isContainer()) {
+    return;
+  }
+  if (parent == root_) {
+    warn("removeMovieClip: cannot remove a timeline-placed clip");
+    return;
+  }
+  auto* container = static_cast<DisplayObjectContainer*>(parent);
+  if (auto removed = container->removeChild(&clip)) {
+    clip_objects_.erase(removed.get());
+    clip_actions_.erase(removed.get());
+  }
+}
+
+// --- audio ------------------------------------------------------------------
+
+const MovieDefinition* Runtime::movieForClip(const DisplayObject* clip) const {
+  const DisplayObject* node = clip;
+  while (node != nullptr) {
+    const auto found = clip_movies_.find(node);
+    if (found != clip_movies_.end()) {
+      return found->second;
+    }
+    node = node->parent();
+  }
+  return movie_;
+}
+
+const swf::DefineSound* Runtime::resolveSound(DisplayObject* clip, Atom id) const {
+  const CharacterDictionary* dictionary = clip != nullptr ? clip->dictionary() : nullptr;
+  if (dictionary == nullptr) {
+    dictionary = &movie_->characters;
+  }
+  if (!id.isNumber()) {
+    const std::string name = toString(id);
+    const MovieDefinition* movie = movieForClip(clip);
+    if (movie != nullptr) {
+      for (const auto& [character_id, export_name] : movie->exports) {
+        if (export_name == name) {
+          return dictionary->findSound(character_id);
+        }
+      }
+    }
+    return nullptr;
+  }
+  const auto character_id = static_cast<CharacterId>(id.toInt32());
+  const auto* sound = dictionary->findSound(character_id);
+  if (sound != nullptr) {
+    return sound;
+  }
+  return movie_ != nullptr ? movie_->characters.findSound(character_id) : nullptr;
+}
+
+std::uint64_t Runtime::playSoundCharacter(CharacterId id, DisplayObject* clip,
+                                          const swf::SoundInfo& info, float volume, float pan) {
+  if (mixer_ == nullptr) {
+    return 0;
+  }
+  const swf::DefineSound* definition = resolveSound(clip, Atom::makeInt(static_cast<int>(id)));
+  if (definition == nullptr) {
+    return 0;
+  }
+  auto decoded = mixer_->soundFor(*definition);
+  if (decoded == nullptr || decoded->empty()) {
+    return 0;
+  }
+  audio::ChannelOptions options;
+  options.begin_frame = info.has_in_point ? info.in_point : 0;
+  options.end_frame = info.has_out_point ? info.out_point : 0;
+  options.loops = info.loop_count <= 1 ? 0 : info.loop_count;
+  options.volume = volume;
+  options.pan = pan;
+  return mixer_->start(std::move(decoded), options);
+}
+
+void Runtime::playFrameSounds(MovieClipObject& clip, const swf::TimelineFrame& frame) {
+  if (mixer_ == nullptr) {
+    return;
+  }
+  for (const auto& op : frame.ops) {
+    if (op.kind != swf::ControlOpKind::StartSound) {
+      continue;
+    }
+    const auto channel = playSoundCharacter(op.start_sound.sound_id, &clip, op.start_sound.info);
+    if (channel == 0) {
+      warn("StartSound: sound " + std::to_string(op.start_sound.sound_id) + " is unavailable");
+    }
+  }
+
+  if (!frame.stream_block.has_value()) {
+    return;
+  }
+  const MovieDefinition* movie = movieForClip(&clip);
+  if (movie == nullptr || !movie->stream_head.has_value()) {
+    return;
+  }
+  auto cached = stream_cache_.find(&frame);
+  if (cached == stream_cache_.end()) {
+    auto decoded = audio::decodeStreamBlock(*movie->stream_head, frame.stream_block->data);
+    if (!decoded.ok()) {
+      warn("SoundStreamBlock: " + decoded.error);
+      stream_cache_[&frame] = nullptr;
+      return;
+    }
+    cached = stream_cache_
+                 .emplace(&frame, std::make_shared<audio::Sound>(std::move(decoded.sound)))
+                 .first;
+  }
+  if (cached->second != nullptr) {
+    mixer_->queueStream(cached->second);
+  }
+}
+
+void Runtime::playButtonSound(ButtonObject& button, swf::ButtonSoundTrigger trigger) {
+  if (mixer_ == nullptr) {
+    return;
+  }
+  const CharacterDictionary* dictionary = button.dictionary();
+  if (dictionary == nullptr) {
+    return;
+  }
+  const swf::ButtonSoundTag* sounds = dictionary->findButtonSound(button.characterId());
+  if (sounds == nullptr) {
+    return;
+  }
+  const auto& entry = sounds->trigger(trigger);
+  if (!entry.has_value()) {
+    return;
+  }
+  (void)playSoundCharacter(entry->sound_id, &button, entry->info);
+}
+
+void Runtime::stopAllSounds() {
+  if (mixer_ != nullptr) {
+    mixer_->stopAll();
+  }
+  for (const auto& handle : sound_handles_) {
+    handle->channel = 0;
+  }
+}
+
+void Runtime::processAudio() {
+  if (mixer_ == nullptr) {
+    return;
+  }
+  (void)mixer_->takeStopped();
+  for (const auto channel : mixer_->takeFinished()) {
+    for (const auto& handle : sound_handles_) {
+      if (handle->channel != channel) {
+        continue;
+      }
+      handle->channel = 0;
+      const Atom handler = getMember(handle->object, "onSoundComplete");
+      if (isFunction(handler)) {
+        (void)callFunction(handler, handle->object, {});
+      }
+    }
+  }
+}
+
+Atom Runtime::makeSoundObject(Atom target) {
+  Atom object = makeObject();
+  auto* script = static_cast<avm2::ScriptObject*>(object.asObject());
+
+  auto handle = std::make_shared<SoundHandle>();
+  handle->object = object;
+  handle->target = resolveClip(target);
+  if (handle->target == nullptr) {
+    handle->target = root_;
+  }
+  sound_handles_.push_back(handle);
+  SoundHandle* state = handle.get();
+
+  script->setProperty(nullptr, internName("attachSound"),
+                      FunctionObject::makeNative(
+                          "attachSound",
+                          [state](Runtime& runtime, Atom, std::span<const Atom> args) -> Atom {
+                            if (args.empty()) {
+                              return Atom::undefined();
+                            }
+                            const auto* sound = runtime.resolveSound(state->target, args[0]);
+                            if (sound == nullptr) {
+                              runtime.warn("Sound.attachSound: no sound named '" +
+                                           toString(args[0]) + "'");
+                              return Atom::undefined();
+                            }
+                            state->attached = sound;
+                            state->decoded =
+                                runtime.mixer_ != nullptr ? runtime.mixer_->soundFor(*sound)
+                                                          : nullptr;
+                            return Atom::undefined();
+                          }));
+
+  script->setProperty(
+      nullptr, internName("start"),
+      FunctionObject::makeNative("start", [state](Runtime& runtime, Atom,
+                                                  std::span<const Atom> args) -> Atom {
+        if (state->attached == nullptr) {
+          runtime.warn("Sound.start: attachSound() was not called");
+          return Atom::undefined();
+        }
+        if (runtime.mixer_ == nullptr) {
+          return Atom::undefined();
+        }
+        audio::ChannelOptions options;
+        if (!args.empty()) {
+          const double offset_seconds = std::max(0.0, toNumber(args[0]));
+          options.begin_frame = static_cast<std::size_t>(offset_seconds * audio::kSampleRate);
+        }
+        const int loops = args.size() > 1 ? args[1].toInt32() : 0;
+        options.loops = loops > 1 ? loops : 0;
+        options.volume = state->volume;
+        options.pan = state->pan;
+        auto decoded = state->decoded;
+        if (decoded == nullptr) {
+          decoded = runtime.mixer_->soundFor(*state->attached);
+          state->decoded = decoded;
+        }
+        state->channel = runtime.mixer_->start(std::move(decoded), options);
+        return Atom::undefined();
+      }));
+
+  script->setProperty(
+      nullptr, internName("stop"),
+      FunctionObject::makeNative("stop", [state](Runtime& runtime, Atom,
+                                                 std::span<const Atom>) -> Atom {
+        if (runtime.mixer_ != nullptr && state->channel != 0) {
+          runtime.mixer_->stop(state->channel);
+        }
+        state->channel = 0;
+        return Atom::undefined();
+      }));
+
+  script->setProperty(
+      nullptr, internName("setVolume"),
+      FunctionObject::makeNative("setVolume", [state](Runtime& runtime, Atom,
+                                                      std::span<const Atom> args) -> Atom {
+        if (args.empty()) {
+          return Atom::undefined();
+        }
+        const double volume = std::clamp(toNumber(args[0]), 0.0, 100.0);
+        state->volume = static_cast<float>(volume / 100.0);
+        if (runtime.mixer_ != nullptr && state->channel != 0) {
+          runtime.mixer_->setVolume(state->channel, state->volume);
+        }
+        return Atom::undefined();
+      }));
+
+  script->setProperty(
+      nullptr, internName("getVolume"),
+      FunctionObject::makeNative("getVolume", [state](Runtime&, Atom,
+                                                      std::span<const Atom>) -> Atom {
+        return Atom::makeDouble(static_cast<double>(state->volume) * 100.0);
+      }));
+
+  script->setProperty(
+      nullptr, internName("setPan"),
+      FunctionObject::makeNative("setPan", [state](Runtime& runtime, Atom,
+                                                   std::span<const Atom> args) -> Atom {
+        if (args.empty()) {
+          return Atom::undefined();
+        }
+        const double pan = std::clamp(toNumber(args[0]), -100.0, 100.0);
+        state->pan = static_cast<float>(pan / 100.0);
+        if (runtime.mixer_ != nullptr && state->channel != 0) {
+          runtime.mixer_->setPan(state->channel, state->pan);
+        }
+        return Atom::undefined();
+      }));
+
+  script->setProperty(
+      nullptr, internName("getPan"),
+      FunctionObject::makeNative("getPan", [state](Runtime&, Atom,
+                                                   std::span<const Atom>) -> Atom {
+        return Atom::makeDouble(static_cast<double>(state->pan) * 100.0);
+      }));
+
+  script->setProperty(
+      nullptr, internName("getDuration"),
+      FunctionObject::makeNative("getDuration", [state](Runtime&, Atom,
+                                                        std::span<const Atom>) -> Atom {
+        if (state->decoded == nullptr) {
+          return Atom::makeInt(0);
+        }
+        return Atom::makeDouble(static_cast<double>(state->decoded->durationSeconds()) * 1000.0);
+      }));
+
+  return object;
 }
 
 }  // namespace reflash::avm1

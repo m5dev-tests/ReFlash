@@ -94,16 +94,16 @@ void tracePath(std::vector<std::uint8_t>& actions, const std::string& base,
   op(actions, 0x26);  // Trace
 }
 
-/// `object.method(args...)`: CallMethod pops count, name, object, then the
-/// arguments, so the object is pushed after them.
+/// `object.method(args...)`: CallMethod pops the name, the object and then the
+/// argument count, so they are pushed in that order after the arguments.
 void callMethod(std::vector<std::uint8_t>& actions, const PushObject& object,
                 const std::string& name, const std::vector<std::vector<std::uint8_t>>& args) {
   for (const auto& arg : args) {
     appendTags(actions, arg);
   }
+  pushInt(actions, static_cast<std::int32_t>(args.size()));
   object(actions);
   pushString(actions, name);
-  pushInt(actions, static_cast<std::int32_t>(args.size()));
   op(actions, 0x52);  // CallMethod
 }
 
@@ -112,8 +112,8 @@ void callFunction(std::vector<std::uint8_t>& actions, const std::string& name,
   for (const auto& arg : args) {
     appendTags(actions, arg);
   }
-  pushString(actions, name);
   pushInt(actions, static_cast<std::int32_t>(args.size()));
+  pushString(actions, name);
   op(actions, 0x3D);  // CallFunction
 }
 
@@ -269,13 +269,13 @@ void testMovieClipLoaderEventOrder() {
   std::vector<std::uint8_t> script;
   // mcl = new MovieClipLoader(); listener = new Object()
   std::vector<std::uint8_t> new_loader;
-  pushString(new_loader, "MovieClipLoader");
   pushInt(new_loader, 0);
+  pushString(new_loader, "MovieClipLoader");
   op(new_loader, 0x40);  // NewObject
   setVariable(script, "mcl", new_loader);
   std::vector<std::uint8_t> new_listener;
-  pushString(new_listener, "Object");
   pushInt(new_listener, 0);
+  pushString(new_listener, "Object");
   op(new_listener, 0x40);
   setVariable(script, "listener", new_listener);
 
@@ -382,6 +382,11 @@ void testLoadMovieNumAndUnload() {
   }
   const std::vector<std::string> expected{"level frame1", "7", "1"};
   CHECK(harness.runtime->traceLog() == expected);
+  if (harness.runtime->traceLog() != expected) {
+    for (const auto& trace : harness.runtime->traceLog()) {
+      std::fprintf(stderr, "    trace: %s\n", trace.c_str());
+    }
+  }
 
   // unloadMovieNum leaves the level clip placed but without a timeline.
   std::vector<std::uint8_t> unload;

@@ -24,6 +24,9 @@ void printUsage(const char* program) {
       "  --paused           start paused\n"
       "  --no-trace         silence trace() output\n"
       "  --headless         run with SDL's dummy video driver\n"
+      "  --no-audio         do not open an audio device\n"
+      "  --dump-frames DIR  write every frame as DIR/frame_0001.ppm\n"
+      "  --record-wav PATH  mix one frame of audio per tick into PATH (16-bit WAV)\n"
       "\n"
       "keys: space pause/resume, right step, esc/q quit\n",
       program);
@@ -81,6 +84,12 @@ int main(int argc, char** argv) {
       options.trace = false;
     } else if (arg == "--headless") {
       options.video_driver = "dummy";
+    } else if (arg == "--no-audio") {
+      options.audio = false;
+    } else if (arg == "--dump-frames") {
+      options.dump_frames = std::filesystem::path{next("--dump-frames")};
+    } else if (arg == "--record-wav") {
+      options.record_wav = std::filesystem::path{next("--record-wav")};
     } else if (!arg.empty() && arg[0] == '-') {
       std::fprintf(stderr, "unknown option %s\n", arg.c_str());
       printUsage(argv[0]);

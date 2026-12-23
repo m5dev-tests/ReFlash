@@ -41,6 +41,8 @@ class CharacterDictionary {
   void addText(swf::TextDefinition text);
   void addEditText(swf::EditTextDefinition edit);
   void addButton(swf::ButtonDefinition button);
+  void addSound(swf::DefineSound sound);
+  void addButtonSound(swf::ButtonSoundTag sounds);
 
   /// Merges a DefineFontInfo*/DefineFontName payload into an existing font.
   void mergeFontInfo(const swf::Font& info);
@@ -53,6 +55,8 @@ class CharacterDictionary {
   const swf::TextDefinition* findText(CharacterId id) const;
   const swf::EditTextDefinition* findEditText(CharacterId id) const;
   const swf::ButtonDefinition* findButton(CharacterId id) const;
+  const swf::DefineSound* findSound(CharacterId id) const;
+  const swf::ButtonSoundTag* findButtonSound(CharacterId id) const;
 
   std::size_t shapeCount() const noexcept { return shapes_.size(); }
   std::size_t spriteCount() const noexcept { return sprites_.size(); }
@@ -61,9 +65,10 @@ class CharacterDictionary {
   std::size_t textCount() const noexcept { return texts_.size(); }
   std::size_t editTextCount() const noexcept { return edit_texts_.size(); }
   std::size_t buttonCount() const noexcept { return buttons_.size(); }
+  std::size_t soundCount() const noexcept { return sounds_.size(); }
   std::size_t size() const noexcept {
     return shapes_.size() + sprites_.size() + bitmaps_.size() + fonts_.size() + texts_.size() +
-           edit_texts_.size() + buttons_.size();
+           edit_texts_.size() + buttons_.size() + sounds_.size();
   }
   bool empty() const noexcept { return size() == 0; }
 
@@ -75,6 +80,8 @@ class CharacterDictionary {
   std::unordered_map<CharacterId, swf::TextDefinition> texts_;
   std::unordered_map<CharacterId, swf::EditTextDefinition> edit_texts_;
   std::unordered_map<CharacterId, swf::ButtonDefinition> buttons_;
+  std::unordered_map<CharacterId, swf::DefineSound> sounds_;
+  std::unordered_map<CharacterId, swf::ButtonSoundTag> button_sounds_;
 };
 
 /// Converts a SWF MATRIX into stage space (translate in twips becomes pixels).
@@ -549,6 +556,8 @@ struct MovieDefinition {
   std::unordered_map<CharacterId, std::string> symbol_classes;
   std::vector<std::pair<CharacterId, std::string>> exports;
   Rgba8 background{255, 255, 255, 255};
+  /// Movie-level SoundStreamHead; SoundStreamBlocks live on the frames.
+  std::optional<swf::SoundStreamHead> stream_head;
   /// Raw DoABC / DoABC2 tags, kept opaque for the host to compile.
   std::vector<AbcBlock> abc_blocks;
   swf::Rect frame_size{};

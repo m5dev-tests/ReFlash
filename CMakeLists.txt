@@ -19,6 +19,13 @@ find_package(JPEG REQUIRED)
 find_package(PNG REQUIRED)
 find_package(Freetype QUIET)
 
+# libmpg123 decodes the MP3 frames SWF stores in DefineSound/SoundStreamBlock.
+# Debian ships no CMake config for it, so probe the header and library directly.
+find_path(MPG123_INCLUDE_DIR mpg123.h PATH_SUFFIXES x86_64-linux-gnu aarch64-linux-gnu
+  PATHS /usr/include /usr/local/include)
+find_library(MPG123_LIBRARY NAMES mpg123 libmpg123
+  PATHS /usr/lib /usr/local/lib /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu)
+
 # SDL2 for the interactive player. Debian/Ubuntu ship an sdl2-config script but
 # no CMake package config, and pkg-config is not guaranteed, so probe the usual
 # locations directly.
@@ -56,11 +63,13 @@ add_library(reflash_core STATIC
   src/swf/text_tags.cpp
   src/render/text.cpp
   src/media/image.cpp
+  src/media/audio.cpp
   src/render/surface.cpp
   src/render/filter.cpp
   src/render/rasterizer.cpp
   src/render/sw/backend_sw.cpp
   src/swf/display_tags.cpp
+  src/swf/sound_tags.cpp
   src/swf/action_tags.cpp
   src/render/displaylist.cpp
   src/avm/native/display_natives.cpp
@@ -93,6 +102,15 @@ target_link_libraries(reflash_core
   PUBLIC ZLIB::ZLIB LibLZMA::LibLZMA
   PRIVATE reflash_warnings JPEG::JPEG PNG::PNG
 )
+
+if(MPG123_INCLUDE_DIR AND MPG123_LIBRARY)
+  target_compile_definitions(reflash_core PRIVATE REFLASH_HAVE_MPG123=1)
+  target_include_directories(reflash_core PRIVATE ${MPG123_INCLUDE_DIR})
+  target_link_libraries(reflash_core PRIVATE ${MPG123_LIBRARY})
+  message(STATUS "MP3 audio: libmpg123 found")
+else()
+  message(STATUS "MP3 audio: libmpg123 not found, MP3 sounds will be skipped")
+endif()
 
 if(FREETYPE_FOUND)
   target_compile_definitions(reflash_core PRIVATE REFLASH_HAVE_FREETYPE=1)
@@ -172,6 +190,10 @@ add_test(NAME load_movie COMMAND test_load_movie)
 add_executable(test_shared_object tests/test_shared_object.cpp)
 target_link_libraries(test_shared_object PRIVATE reflash_core reflash_warnings)
 add_test(NAME shared_object COMMAND test_shared_object)
+
+add_executable(test_audio tests/test_audio.cpp)
+target_link_libraries(test_audio PRIVATE reflash_core reflash_warnings)
+add_test(NAME audio COMMAND test_audio)
 
 add_executable(test_avm1 tests/test_avm1.cpp)
 target_link_libraries(test_avm1 PRIVATE reflash_core reflash_warnings)
