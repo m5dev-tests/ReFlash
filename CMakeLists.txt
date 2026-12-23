@@ -32,6 +32,9 @@ add_library(reflash_core STATIC
   src/render/surface.cpp
   src/render/rasterizer.cpp
   src/render/sw/backend_sw.cpp
+  src/swf/display_tags.cpp
+  src/render/displaylist.cpp
+  src/avm/native/display_natives.cpp
   src/core/gc.cpp
   src/core/name.cpp
   src/swf/abc.cpp
@@ -46,6 +49,9 @@ add_library(reflash_core STATIC
   src/avm/native/math_natives.cpp
   src/avm/native/date_natives.cpp
 )
+
+# Tests include shared helpers from tests/support.
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/tests)
 
 target_include_directories(reflash_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -84,3 +90,7 @@ add_test(NAME avm2_hello COMMAND test_avm2_hello)
 add_executable(test_avm2_natives tests/test_avm2_natives.cpp)
 target_link_libraries(test_avm2_natives PRIVATE reflash_core reflash_warnings)
 add_test(NAME avm2_natives COMMAND test_avm2_natives)
+
+add_executable(test_displaylist tests/test_displaylist.cpp)
+target_link_libraries(test_displaylist PRIVATE reflash_core reflash_warnings)
+add_test(NAME displaylist COMMAND test_displaylist)

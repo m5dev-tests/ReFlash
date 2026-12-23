@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -8,10 +10,14 @@
 #include <utility>
 #include <vector>
 
+#include "avm/avm2/interp.h"
+#include "avm/native/display_natives.h"
 #include "render/backend.h"
+#include "render/displaylist.h"
 #include "render/rasterizer.h"
 #include "render/surface.h"
 #include "render/sw/backend_sw.h"
+#include "swf/abc.h"
 #include "swf/reader.h"
 #include "swf/shape.h"
 #include "swf/tags.h"
@@ -23,34 +29,116 @@ struct Options {
   std::string output;
   float scale{1.0f};
   std::optional<std::uint16_t> shape_id;
+  /// Frame-by-frame mode: number of frames to render (0 = single image mode).
+  int frames{0};
+  std::string out_dir{"."};
 };
 
 void usage() {
   std::fprintf(stderr,
                "usage: swfrender <input.swf> <output.ppm> [--scale N] [--shape ID] [--no-stroke]\n"
-               "  --scale N   zoom on top of 20 twips per pixel (default 1.0)\n"
-               "  --shape ID  render only the DefineShape* with that character id\n");
+               "       swfrender <input.swf> --frames N [--out-dir DIR] [--scale N]\n"
+               "  --scale N     zoom on top of 20 twips per pixel (default 1.0)\n"
+               "  --shape ID    render only the DefineShape* with that character id\n"
+               "  --frames N    render N timeline frames to DIR/frame_0001.ppm, ...\n"
+               "  --out-dir DIR directory for --frames output (default '.')\n");
 }
 
 bool parseOptions(int argc, char** argv, Options& options) {
-  if (argc < 3) {
+  if (argc < 2) {
     return false;
   }
   options.input = argv[1];
-  options.output = argv[2];
-  for (int i = 3; i < argc; ++i) {
+  int first_flag = 2;
+  if (argc > 2 && std::string_view{argv[2]}.rfind("--", 0) != 0) {
+    options.output = argv[2];
+    first_flag = 3;
+  }
+  for (int i = first_flag; i < argc; ++i) {
     const std::string_view flag = argv[i];
     if (flag == "--scale" && i + 1 < argc) {
       options.scale = std::strtof(argv[++i], nullptr);
     } else if (flag == "--shape" && i + 1 < argc) {
       options.shape_id = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 10));
+    } else if (flag == "--frames" && i + 1 < argc) {
+      options.frames = static_cast<int>(std::strtol(argv[++i], nullptr, 10));
+    } else if (flag == "--out-dir" && i + 1 < argc) {
+      options.out_dir = argv[++i];
     } else if (flag == "--no-stroke") {
       // handled by the caller through draw_strokes
     } else {
       return false;
     }
   }
-  return !options.input.empty() && !options.output.empty() && options.scale > 0.0f;
+  if (options.input.empty() || options.scale <= 0.0f) {
+    return false;
+  }
+  return options.frames > 0 || !options.output.empty();
+}
+
+/// Renders `options.frames` timeline frames through the display list.
+int renderFrames(const swf::Reader& reader, const Options& options) {
+  swf::Diagnostic diagnostic;
+  auto movie = reflash::buildMovieDefinition(reader, &diagnostic);
+  if (!movie) {
+    std::fprintf(stderr, "%s\n", diagnostic.message.c_str());
+    return 1;
+  }
+
+  reflash::Stage stage(*movie);
+  stage.setScale(options.scale);
+
+  // Compile the first DoABC block so timeline scripts can drive the clip.
+  std::optional<swf::AbcFile> abc;
+  std::unique_ptr<reflash::avm2::Vm> vm;
+  std::unique_ptr<reflash::avm2::DisplayBridge> bridge;
+  if (!movie->abc_blocks.empty()) {
+    const auto& block = movie->abc_blocks.front();
+    abc = swf::parseAbcFromTag(block.code, block.payload, &diagnostic);
+    if (!abc) {
+      std::fprintf(stderr, "abc: %s\n", diagnostic.message.c_str());
+    } else {
+      vm = std::make_unique<reflash::avm2::Vm>(*abc);
+      vm->setTraceSink([](std::string_view line) {
+        std::printf("trace: %.*s\n", static_cast<int>(line.size()), line.data());
+      });
+      bridge = std::make_unique<reflash::avm2::DisplayBridge>(*vm, stage);
+      bridge->setSymbolClasses(movie->symbol_classes);
+      bridge->install();
+      bridge->bindDocumentClass();
+      for (std::size_t i = 0; i < abc->scripts.size(); ++i) {
+        const auto result = vm->runScript(static_cast<std::uint32_t>(i));
+        if (!result.ok()) {
+          std::fprintf(stderr, "script %zu: %s\n", i, result.message.c_str());
+        }
+      }
+    }
+  }
+
+  std::error_code error;
+  std::filesystem::create_directories(options.out_dir, error);
+  if (error) {
+    std::fprintf(stderr, "cannot create %s: %s\n", options.out_dir.c_str(),
+                 error.message().c_str());
+    return 1;
+  }
+
+  reflash::BackendSW backend;
+  for (int frame = 1; frame <= options.frames; ++frame) {
+    stage.render(backend);
+    char name[32];
+    std::snprintf(name, sizeof name, "frame_%04d.ppm", frame);
+    const auto path = std::filesystem::path(options.out_dir) / name;
+    if (!stage.surface().writePPM(path)) {
+      std::fprintf(stderr, "cannot write %s\n", path.string().c_str());
+      return 1;
+    }
+    std::printf("%s: frame %d/%d (%ux%u)\n", path.string().c_str(), frame, options.frames,
+                static_cast<unsigned>(stage.width()), static_cast<unsigned>(stage.height()));
+    stage.advanceFrame();
+  }
+  stage.releaseTextures(backend);
+  return 0;
 }
 
 }  // namespace
@@ -74,6 +162,10 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "%s: %s (at byte %zu)\n", options.input.c_str(),
                  diagnostic.message.c_str(), diagnostic.offset);
     return 1;
+  }
+
+  if (options.frames > 0) {
+    return renderFrames(*reader, options);
   }
 
   reflash::RasterOptions raster_options;

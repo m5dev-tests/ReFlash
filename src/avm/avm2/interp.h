@@ -113,6 +113,10 @@ class Vm {
 
   std::size_t collectGarbage();
 
+  /// Registers a callback that appends extra GC roots. Hosts use it to keep
+  /// objects alive that live outside the interpreter (e.g. display wrappers).
+  void addRootProvider(std::function<void(std::vector<std::uintptr_t>&)> provider);
+
   // --- introspection (tests/diagnostics) --------------------------------
   const Traits* objectTraits() const noexcept { return object_traits_; }
   const std::vector<ClassObject*>& abcClasses() const noexcept { return abc_classes_; }
@@ -173,6 +177,7 @@ class Vm {
   std::unordered_map<StringId, ClassObject*> classes_;
   std::unordered_map<const swf::MethodBody*, std::unique_ptr<VerifiedMethod>> verified_cache_;
 
+  std::vector<std::function<void(std::vector<std::uintptr_t>&)>> root_providers_;
   std::function<void(std::string_view)> trace_sink_;
   std::vector<std::string> trace_lines_;
   Frame* frame_{nullptr};

@@ -1,0 +1,433 @@
+#pragma once
+
+// Shared abcFile assembler for tests: encodes constant pools, methods, classes,
+// scripts and method bodies the way an AS3 compiler would.
+
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "avm/avm2/opcodes.h"
+#include "swf/abc.h"
+#include "swf/tags.h"
+
+namespace reflash::test {
+
+using reflash::avm2::Op;
+
+inline std::uint16_t raw(Op op) { return reflash::avm2::toRaw(op); }
+
+// --- bytecode assembler ----------------------------------------------------
+
+void appendU30(std::vector<std::uint8_t>& out, std::uint32_t value) {
+  do {
+    std::uint8_t byte = static_cast<std::uint8_t>(value & 0x7F);
+    value >>= 7;
+    if (value != 0) {
+      byte |= 0x80;
+    }
+    out.push_back(byte);
+  } while (value != 0);
+}
+
+void appendS32(std::vector<std::uint8_t>& out, std::int32_t value) {
+  std::int32_t remaining = value;
+  for (;;) {
+    auto byte = static_cast<std::uint8_t>(remaining & 0x7F);
+    remaining >>= 7;
+    const bool done =
+        (remaining == 0 && (byte & 0x40) == 0) || (remaining == -1 && (byte & 0x40) != 0);
+    if (!done) {
+      byte |= 0x80;
+    }
+    out.push_back(byte);
+    if (done) {
+      break;
+    }
+  }
+}
+
+void appendD64(std::vector<std::uint8_t>& out, double value) {
+  std::uint64_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  for (unsigned i = 0; i < 8; ++i) {
+    out.push_back(static_cast<std::uint8_t>((bits >> (8 * i)) & 0xFF));
+  }
+}
+
+class Code {
+ public:
+  Code& op(Op opcode) {
+    bytes.push_back(static_cast<std::uint8_t>(raw(opcode)));
+    return *this;
+  }
+  Code& u8(std::uint8_t value) {
+    bytes.push_back(value);
+    return *this;
+  }
+  Code& u30(std::uint32_t value) {
+    appendU30(bytes, value);
+    return *this;
+  }
+  Code& s24(std::int32_t value) {
+    const auto bits = static_cast<std::uint32_t>(value);
+    bytes.push_back(static_cast<std::uint8_t>(bits & 0xFF));
+    bytes.push_back(static_cast<std::uint8_t>((bits >> 8) & 0xFF));
+    bytes.push_back(static_cast<std::uint8_t>((bits >> 16) & 0xFF));
+    return *this;
+  }
+  /// pushbyte for immediates in [-128, 127].
+  Code& imm(std::int32_t value) {
+    op(Op::PushByte);
+    bytes.push_back(static_cast<std::uint8_t>(static_cast<std::int8_t>(value)));
+    return *this;
+  }
+  Code& s(std::uint32_t pool_index) {  // pushstring
+    op(Op::PushString);
+    return u30(pool_index);
+  }
+  Code& d(std::uint32_t pool_index) {  // pushdouble
+    op(Op::PushDouble);
+    return u30(pool_index);
+  }
+  Code& callPropVoid(std::uint32_t multiname, std::uint32_t argc) {
+    op(Op::CallPropVoid);
+    u30(multiname);
+    return u30(argc);
+  }
+  Code& callProp(std::uint32_t multiname, std::uint32_t argc) {
+    op(Op::CallProperty);
+    u30(multiname);
+    return u30(argc);
+  }
+  Code& getProp(std::uint32_t multiname) {
+    op(Op::GetProperty);
+    return u30(multiname);
+  }
+  Code& setProp(std::uint32_t multiname) {
+    op(Op::SetProperty);
+    return u30(multiname);
+  }
+  /// getlex on a name.
+  Code& getLex(std::uint32_t multiname) {
+    op(Op::GetLex);
+    return u30(multiname);
+  }
+
+  std::size_t here() const { return bytes.size(); }
+
+  std::size_t branchTo(Op opcode) {
+    op(opcode);
+    const auto token = bytes.size();
+    bytes.resize(token + 3, 0);
+    return token;
+  }
+  /// Resolves a branch whose displacement is relative to the instruction end.
+  void patch(std::size_t token, std::size_t target) {
+    const auto delta = static_cast<std::int32_t>(target) - static_cast<std::int32_t>(token + 3);
+    store24(token, delta);
+  }
+  /// Resolves a displacement relative to `base` (lookupswitch semantics).
+  void patchRelative(std::size_t token, std::size_t base, std::size_t target) {
+    store24(token, static_cast<std::int32_t>(target) - static_cast<std::int32_t>(base));
+  }
+
+  std::vector<std::uint8_t> bytes;
+
+ private:
+  void store24(std::size_t token, std::int32_t delta) {
+    const auto bits = static_cast<std::uint32_t>(delta);
+    bytes[token] = static_cast<std::uint8_t>(bits & 0xFF);
+    bytes[token + 1] = static_cast<std::uint8_t>((bits >> 8) & 0xFF);
+    bytes[token + 2] = static_cast<std::uint8_t>((bits >> 16) & 0xFF);
+  }
+};
+
+// --- abcFile builder -------------------------------------------------------
+
+class AbcBuilder {
+ public:
+  struct MethodSpec {
+    std::uint32_t param_count{0};
+    std::uint32_t max_stack{8};
+    std::uint32_t local_count{1};  // includes `this` for instance methods
+    std::vector<std::uint8_t> code;
+    std::vector<swf::ExceptionInfo> exceptions;
+  };
+
+  struct TraitSpec {
+    std::string name;
+    swf::TraitKind kind{swf::TraitKind::Slot};
+    std::uint32_t method{0};
+    std::uint32_t disp_id{0};
+    std::uint32_t slot_id{0};
+    std::uint32_t vindex{0};
+    swf::ConstantKind vkind{swf::ConstantKind::Int};
+    std::uint32_t name_mn{0};  // filled by prepare()
+  };
+
+  struct ClassSpec {
+    std::string name;
+    std::string super;
+    std::vector<TraitSpec> traits;
+    std::uint32_t cinit{0};
+    std::uint32_t iinit{0};
+    std::uint8_t flags{0};
+    std::uint32_t name_mn{0};   // filled by prepare()
+    std::uint32_t super_mn{0};  // filled by prepare()
+  };
+
+  struct ScriptSpec {
+    std::uint32_t init_method{0};
+    std::vector<TraitSpec> traits;
+  };
+
+  AbcBuilder() {
+    strings_.emplace_back();
+    integers_.push_back(0);
+    doubles_.push_back(0.0);
+    namespaces_.push_back(NamespaceEntry{0x16, 0});
+    multinames_.push_back(MultinameEntry{0x07, {0, 0}});
+    methods_.push_back(MethodSpec{});  // index 0 is the "no method" sentinel
+  }
+
+  std::uint32_t addString(std::string_view text) {
+    strings_.emplace_back(text);
+    return static_cast<std::uint32_t>(strings_.size() - 1);
+  }
+  std::uint32_t addInt(std::int32_t value) {
+    integers_.push_back(value);
+    return static_cast<std::uint32_t>(integers_.size() - 1);
+  }
+  std::uint32_t addDouble(double value) {
+    doubles_.push_back(value);
+    return static_cast<std::uint32_t>(doubles_.size() - 1);
+  }
+  std::uint32_t addNamespace(std::uint8_t kind, std::uint32_t name) {
+    namespaces_.push_back(NamespaceEntry{kind, name});
+    return static_cast<std::uint32_t>(namespaces_.size() - 1);
+  }
+  std::uint32_t addQName(std::uint32_t ns, std::uint32_t name) {
+    multinames_.push_back(MultinameEntry{0x07, {ns, name}});
+    return static_cast<std::uint32_t>(multinames_.size() - 1);
+  }
+  /// Package QName for a plain name, as the compiler emits for public members.
+  std::uint32_t qname(std::string_view name) {
+    if (package_ns_ == 0) {
+      package_ns_ = addNamespace(0x16, addString(""));
+    }
+    return addQName(package_ns_, addString(name));
+  }
+  /// MultinameL: the property name comes from the stack (`a[i]`).
+  std::uint32_t multinameL() {
+    if (package_ns_ == 0) {
+      package_ns_ = addNamespace(0x16, addString(""));
+    }
+    if (multiname_l_ == 0) {
+      const auto ns_set = addNamespaceSet();
+      multinames_.push_back(MultinameEntry{0x1B, {ns_set}});
+      multiname_l_ = static_cast<std::uint32_t>(multinames_.size() - 1);
+    }
+    return multiname_l_;
+  }
+  std::uint32_t addNamespaceSet() {
+    namespace_sets_.push_back(std::vector<std::uint32_t>{package_ns_});
+    return static_cast<std::uint32_t>(namespace_sets_.size() - 1);
+  }
+
+  std::uint32_t addMethod(MethodSpec spec) {
+    methods_.push_back(spec);
+    return static_cast<std::uint32_t>(methods_.size() - 1);
+  }
+
+  std::size_t addClass(ClassSpec spec) {
+    classes_.push_back(std::move(spec));
+    return classes_.size() - 1;
+  }
+
+  std::size_t addScript(ScriptSpec spec) {
+    scripts_.push_back(std::move(spec));
+    return scripts_.size() - 1;
+  }
+
+  /// Resolves every name the class/script tables need *before* the pools are
+  /// written, because qname() appends to the pools.
+  void prepare() {
+    if (prepared_) {
+      return;
+    }
+    prepared_ = true;
+    for (auto& klass : classes_) {
+      klass.name_mn = qname(klass.name);
+      klass.super_mn = klass.super.empty() ? 0 : qname(klass.super);
+      for (auto& trait : klass.traits) {
+        trait.name_mn = qname(trait.name);
+      }
+    }
+    for (auto& script : scripts_) {
+      for (auto& trait : script.traits) {
+        trait.name_mn = qname(trait.name);
+      }
+    }
+  }
+
+  std::vector<std::uint8_t> build() {
+    prepare();
+    std::vector<std::uint8_t> out{16, 0, 46, 0};
+
+    appendU30(out, static_cast<std::uint32_t>(integers_.size()));
+    for (std::size_t i = 1; i < integers_.size(); ++i) {
+      appendS32(out, integers_[i]);
+    }
+    appendU30(out, 1);  // uint pool: none
+    appendU30(out, static_cast<std::uint32_t>(doubles_.size()));
+    for (std::size_t i = 1; i < doubles_.size(); ++i) {
+      appendD64(out, doubles_[i]);
+    }
+    appendU30(out, static_cast<std::uint32_t>(strings_.size()));
+    for (std::size_t i = 1; i < strings_.size(); ++i) {
+      appendU30(out, static_cast<std::uint32_t>(strings_[i].size() + 1));
+      out.insert(out.end(), strings_[i].begin(), strings_[i].end());
+      out.push_back(0);
+    }
+    appendU30(out, static_cast<std::uint32_t>(namespaces_.size()));
+    for (std::size_t i = 1; i < namespaces_.size(); ++i) {
+      out.push_back(namespaces_[i].kind);
+      appendU30(out, namespaces_[i].name);
+    }
+    appendU30(out, static_cast<std::uint32_t>(namespace_sets_.size() + 1));
+    for (const auto& set : namespace_sets_) {
+      appendU30(out, static_cast<std::uint32_t>(set.size()));
+      for (const auto ns : set) {
+        appendU30(out, ns);
+      }
+    }
+    appendU30(out, static_cast<std::uint32_t>(multinames_.size()));
+    for (std::size_t i = 1; i < multinames_.size(); ++i) {
+      out.push_back(multinames_[i].kind);
+      for (const auto field : multinames_[i].fields) {
+        appendU30(out, field);
+      }
+    }
+
+    // method_info
+    appendU30(out, static_cast<std::uint32_t>(methods_.size() - 1));
+    for (std::size_t i = 1; i < methods_.size(); ++i) {
+      appendU30(out, methods_[i].param_count);
+      appendU30(out, 0);  // return type: any
+      for (std::uint32_t p = 0; p < methods_[i].param_count; ++p) {
+        appendU30(out, 0);  // parameter type: any
+      }
+      appendU30(out, 0);  // name
+      out.push_back(0);   // flags
+    }
+
+    appendU30(out, 0);  // metadata
+
+    // instance_info[] then class_info[]
+    appendU30(out, static_cast<std::uint32_t>(classes_.size()));
+    for (const auto& klass : classes_) {
+      appendU30(out, klass.name_mn);
+      appendU30(out, klass.super_mn);
+      out.push_back(klass.flags);
+      appendU30(out, 0);  // interfaces
+      appendU30(out, klass.iinit);
+      appendTraits(out, klass.traits);
+    }
+    for (const auto& klass : classes_) {
+      appendU30(out, klass.cinit);
+      appendTraits(out, {});  // no static traits in these tests
+    }
+
+    // script_info[]
+    appendU30(out, static_cast<std::uint32_t>(scripts_.size()));
+    for (const auto& script : scripts_) {
+      appendU30(out, script.init_method);
+      appendTraits(out, script.traits);
+    }
+
+    // method_body_info[] for every method that has code
+    std::size_t body_count = 0;
+    for (std::size_t i = 1; i < methods_.size(); ++i) {
+      if (!methods_[i].code.empty()) {
+        ++body_count;
+      }
+    }
+    appendU30(out, static_cast<std::uint32_t>(body_count));
+    for (std::size_t i = 1; i < methods_.size(); ++i) {
+      const auto& method = methods_[i];
+      if (method.code.empty()) {
+        continue;
+      }
+      appendU30(out, static_cast<std::uint32_t>(i));
+      appendU30(out, method.max_stack);
+      appendU30(out, method.local_count);
+      appendU30(out, 0);  // init_scope_depth
+      appendU30(out, 0);  // max_scope_depth
+      appendU30(out, static_cast<std::uint32_t>(method.code.size()));
+      out.insert(out.end(), method.code.begin(), method.code.end());
+      appendU30(out, static_cast<std::uint32_t>(method.exceptions.size()));
+      for (const auto& exception : method.exceptions) {
+        appendU30(out, exception.from);
+        appendU30(out, exception.to);
+        appendU30(out, exception.target);
+        appendU30(out, exception.exc_type);
+        appendU30(out, exception.var_name);
+      }
+      appendU30(out, 0);  // traits
+    }
+    return out;
+  }
+
+ private:
+  struct NamespaceEntry {
+    std::uint8_t kind;
+    std::uint32_t name;
+  };
+  struct MultinameEntry {
+    std::uint8_t kind;
+    std::vector<std::uint32_t> fields;
+  };
+
+  void appendTraits(std::vector<std::uint8_t>& out, const std::vector<TraitSpec>& traits) {
+    appendU30(out, static_cast<std::uint32_t>(traits.size()));
+    for (const auto& trait : traits) {
+      appendU30(out, trait.name_mn);
+      out.push_back(static_cast<std::uint8_t>(static_cast<std::uint8_t>(trait.kind) & 0x0F));
+      switch (trait.kind) {
+        case swf::TraitKind::Slot:
+        case swf::TraitKind::Const:
+          appendU30(out, trait.slot_id);
+          appendU30(out, 0);  // type name
+          appendU30(out, trait.vindex);
+          if (trait.vindex != 0) {
+            out.push_back(static_cast<std::uint8_t>(trait.vkind));
+          }
+          break;
+        default:
+          appendU30(out, trait.disp_id);
+          appendU30(out, trait.method);
+          break;
+      }
+    }
+  }
+
+  std::vector<std::string> strings_;
+  std::vector<std::int32_t> integers_;
+  std::vector<double> doubles_;
+  std::vector<NamespaceEntry> namespaces_;
+  std::vector<std::vector<std::uint32_t>> namespace_sets_;
+  std::vector<MultinameEntry> multinames_;
+  std::vector<MethodSpec> methods_;
+  std::vector<ClassSpec> classes_;
+  std::vector<ScriptSpec> scripts_;
+  std::uint32_t package_ns_{0};
+  std::uint32_t multiname_l_{0};
+  bool prepared_{false};
+};
+
+}  // namespace reflash::test

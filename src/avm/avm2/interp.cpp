@@ -1601,6 +1601,12 @@ RunResult Vm::runMethod(std::uint32_t method_index) {
                    "method " + std::to_string(method_index) + " has no body"};
 }
 
+void Vm::addRootProvider(std::function<void(std::vector<std::uintptr_t>&)> provider) {
+  if (provider) {
+    root_providers_.push_back(std::move(provider));
+  }
+}
+
 std::size_t Vm::collectGarbage() {
   std::vector<std::uintptr_t> roots;
   const auto add = [&roots](const std::vector<Atom>& atoms) {
@@ -1621,6 +1627,9 @@ std::size_t Vm::collectGarbage() {
   }
   for (const auto& entry : classes_) {
     roots.push_back(Atom::makeObject(entry.second).bits());
+  }
+  for (auto& provider : root_providers_) {
+    provider(roots);
   }
   return defaultHeap().collect(roots);
 }
