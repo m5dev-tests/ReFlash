@@ -29,6 +29,9 @@ add_library(reflash_core STATIC
   src/swf/tags.cpp
   src/swf/reader.cpp
   src/swf/shape.cpp
+  src/render/surface.cpp
+  src/render/rasterizer.cpp
+  src/render/sw/backend_sw.cpp
 )
 
 target_include_directories(reflash_core PUBLIC
@@ -44,6 +47,9 @@ target_link_libraries(reflash_core
 add_executable(swfdump tools/swfdump.cpp)
 target_link_libraries(swfdump PRIVATE reflash_core reflash_warnings)
 
+add_executable(swfrender tools/swfrender.cpp)
+target_link_libraries(swfrender PRIVATE reflash_core reflash_warnings)
+
 enable_testing()
 
 add_executable(test_sanity tests/test_sanity.cpp)
@@ -53,3 +59,7 @@ add_test(NAME sanity COMMAND test_sanity)
 add_executable(test_swf_reader tests/test_swf_reader.cpp)
 target_link_libraries(test_swf_reader PRIVATE reflash_core reflash_warnings)
 add_test(NAME swf_reader COMMAND test_swf_reader)
+
+add_executable(test_render_sw tests/test_render_sw.cpp)
+target_link_libraries(test_render_sw PRIVATE reflash_core reflash_warnings)
+add_test(NAME render_sw COMMAND test_render_sw)
