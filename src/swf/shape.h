@@ -154,6 +154,17 @@ struct Shape {
   std::size_t edgeCount() const noexcept { return straightEdgeCount() + curvedEdgeCount(); }
 };
 
+/// Parses one font glyph: a SHAPE record with no style arrays and no bounds.
+///
+/// Glyph outlines carry no colours, so the result has a single solid white fill
+/// style (index 1) and every style-change record selects it; callers recolour
+/// the style before rasterizing. `bounds` is computed from the edges because
+/// glyph records do not store one. `consumed`, when given, receives the number
+/// of bytes the glyph occupied.
+std::optional<Shape> parseGlyphShape(std::span<const std::uint8_t> data,
+                                     std::size_t* consumed = nullptr,
+                                     Diagnostic* diagnostic = nullptr);
+
 /// Parses the payload of a DefineShape/2/3/4 tag.
 std::optional<Shape> parseShape(std::span<const std::uint8_t> data, ShapeVersion version,
                                 Diagnostic* diagnostic = nullptr);

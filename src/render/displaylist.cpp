@@ -164,6 +164,55 @@ const Surface* CharacterDictionary::findBitmap(CharacterId id) const {
   return found != bitmaps_.end() ? &found->second.surface : nullptr;
 }
 
+void CharacterDictionary::addFont(swf::Font font) {
+  const auto id = font.character_id;
+  fonts_[id] = std::move(font);
+}
+
+void CharacterDictionary::addText(swf::TextDefinition text) {
+  const auto id = text.character_id;
+  texts_[id] = std::move(text);
+}
+
+void CharacterDictionary::addEditText(swf::EditTextDefinition edit) {
+  const auto id = edit.character_id;
+  edit_texts_[id] = std::move(edit);
+}
+
+void CharacterDictionary::mergeFontInfo(const swf::Font& info) {
+  const auto found = fonts_.find(info.character_id);
+  if (found == fonts_.end()) {
+    return;
+  }
+  swf::Font& font = found->second;
+  if (!info.name.empty()) {
+    font.name = info.name;
+  }
+  font.bold = font.bold || info.bold;
+  font.italic = font.italic || info.italic;
+  font.ansi = font.ansi || info.ansi;
+  font.shift_jis = font.shift_jis || info.shift_jis;
+  if (!info.code_table.empty()) {
+    font.code_table = info.code_table;
+    font.wide_codes = info.wide_codes;
+  }
+}
+
+const swf::Font* CharacterDictionary::findFont(CharacterId id) const {
+  const auto found = fonts_.find(id);
+  return found != fonts_.end() ? &found->second : nullptr;
+}
+
+const swf::TextDefinition* CharacterDictionary::findText(CharacterId id) const {
+  const auto found = texts_.find(id);
+  return found != texts_.end() ? &found->second : nullptr;
+}
+
+const swf::EditTextDefinition* CharacterDictionary::findEditText(CharacterId id) const {
+  const auto found = edit_texts_.find(id);
+  return found != edit_texts_.end() ? &found->second : nullptr;
+}
+
 const swf::DecodedBitmap* CharacterDictionary::findBitmapInfo(CharacterId id) const {
   const auto found = bitmaps_.find(id);
   return found != bitmaps_.end() ? &found->second : nullptr;
@@ -423,6 +472,169 @@ void MovieClipObject::applyRemove(const swf::RemoveObjectTag& remove) {
   (void)removeChildAtDepth(remove.depth);
 }
 
+// --- text objects ----------------------------------------------------------
+
+namespace {
+
+/// Synthetic texture keys for text objects: above the bitmap bridge's 0x8000
+/// range and below 0xFFFF, so a movie never collides with them.
+constexpr std::uint16_t kFirstTextCacheKey = 0xC000;
+std::uint16_t nextTextCacheKey() {
+  static std::uint16_t next = kFirstTextCacheKey;
+  return next++;
+}
+
+FontLookup fontLookup(const CharacterDictionary& characters) {
+  return [&characters](std::uint16_t font_id) { return characters.findFont(font_id); };
+}
+
+}  // namespace
+
+const TextRenderResult* TextDisplayObject::textRender(float scale,
+                                                      const CharacterDictionary& characters) const {
+  if (!rendered_ || rendered_scale_ != scale) {
+    rendered_ = renderText(scale, characters);
+    rendered_scale_ = scale;
+  }
+  return rendered_ ? &*rendered_ : nullptr;
+}
+
+TextObject::TextObject(CharacterId character_id, const swf::TextDefinition* text,
+                       std::uint16_t cache_key)
+    : TextDisplayObject(character_id), text_(text) {
+  setCacheKey(cache_key != 0 ? cache_key : nextTextCacheKey());
+}
+
+std::optional<TextRenderResult> TextObject::renderText(
+    float scale, const CharacterDictionary& characters) const {
+  if (text_ == nullptr) {
+    return std::nullopt;
+  }
+  TextRenderOptions options;
+  options.scale = scale;
+  return reflash::renderText(*text_, fontLookup(characters), options);
+}
+
+EditTextObject::EditTextObject(CharacterId character_id, swf::EditTextDefinition definition,
+                               std::uint16_t cache_key)
+    : TextDisplayObject(character_id), definition_(std::move(definition)) {
+  setCacheKey(cache_key != 0 ? cache_key : nextTextCacheKey());
+  text_ = definition_.initial_text;
+  border_ = definition_.border;
+}
+
+void EditTextObject::setText(std::string text) {
+  if (text == text_) {
+    return;
+  }
+  text_ = std::move(text);
+  markDirty();
+}
+
+void EditTextObject::setTextColor(Rgba8 color) {
+  definition_.text_color = swf::Rgba{color.r, color.g, color.b, color.a};
+  definition_.has_text_color = true;
+  markDirty();
+}
+
+void EditTextObject::setTextHeight(std::uint16_t height) {
+  if (height == definition_.font_height) {
+    return;
+  }
+  definition_.font_height = height;
+  markDirty();
+}
+
+void EditTextObject::setWordWrap(bool word_wrap) {
+  definition_.word_wrap = word_wrap;
+  markDirty();
+}
+
+void EditTextObject::setMultiline(bool multiline) {
+  definition_.multiline = multiline;
+  markDirty();
+}
+
+void EditTextObject::setBorder(bool border) {
+  border_ = border;
+  markDirty();
+}
+
+void EditTextObject::setBorderColor(Rgba8 color) {
+  border_color_ = color;
+  markDirty();
+}
+
+void EditTextObject::setBackground(bool background) {
+  background_ = background;
+  markDirty();
+}
+
+void EditTextObject::setBackgroundColor(Rgba8 color) {
+  background_color_ = color;
+  markDirty();
+}
+
+void EditTextObject::setAlign(swf::TextAlign align) {
+  definition_.align = align;
+  markDirty();
+}
+
+void EditTextObject::setFontId(std::uint16_t font_id) {
+  definition_.font_id = font_id;
+  definition_.has_font = true;
+  markDirty();
+}
+
+void EditTextObject::setUseOutlines(bool use_outlines) {
+  definition_.use_outlines = use_outlines;
+  markDirty();
+}
+
+void EditTextObject::setSize(float width_px, float height_px) {
+  if (!(width_px > 0.0f) || !(height_px > 0.0f)) {
+    return;
+  }
+  const auto to_twips = [](float pixels) {
+    return static_cast<std::int32_t>(std::lround(static_cast<double>(pixels) * swf::kTwipsPerPixel));
+  };
+  definition_.bounds = swf::Rect{0, to_twips(width_px), 0, to_twips(height_px)};
+  markDirty();
+}
+
+std::int32_t EditTextObject::measuredTextWidth(const CharacterDictionary& characters) const {
+  return reflash::measureEditText(definition_, text_, fontLookup(characters));
+}
+
+std::optional<TextRenderResult> EditTextObject::renderText(
+    float scale, const CharacterDictionary& characters) const {
+  TextRenderOptions options;
+  options.scale = scale;
+  auto rendered = reflash::renderEditText(definition_, text_, fontLookup(characters), options);
+  if (!rendered) {
+    return rendered;
+  }
+
+  // Background and border live in the field's box, which is exactly the
+  // surface renderEditText produced.
+  Surface& surface = rendered->surface;
+  if (background_) {
+    surface.clear(background_color_);
+  }
+  if (border_) {
+    const Rgba8 colour = border_color_;
+    for (int x = 0; x < surface.width(); ++x) {
+      surface.blendPixel(x, 0, colour);
+      surface.blendPixel(x, surface.height() - 1, colour);
+    }
+    for (int y = 0; y < surface.height(); ++y) {
+      surface.blendPixel(0, y, colour);
+      surface.blendPixel(surface.width() - 1, y, colour);
+    }
+  }
+  return rendered;
+}
+
 std::unique_ptr<DisplayObject> MovieClipObject::createObject(
     CharacterId character_id, const swf::PlaceObjectTag& place) {
   if (dictionary_ == nullptr) {
@@ -439,8 +651,12 @@ std::unique_ptr<DisplayObject> MovieClipObject::createObject(
     created = std::make_unique<ShapeObject>(character_id, shape);
   } else if (const auto* bitmap = dictionary_->findBitmap(character_id)) {
     created = std::make_unique<BitmapObject>(character_id, bitmap);
+  } else if (const auto* text = dictionary_->findText(character_id)) {
+    created = std::make_unique<TextObject>(character_id, text);
+  } else if (const auto* edit = dictionary_->findEditText(character_id)) {
+    created = std::make_unique<EditTextObject>(character_id, *edit);
   } else {
-    // Text, buttons, video and sounds are not modelled yet.
+    // Buttons, video and sounds are not modelled yet.
     return nullptr;
   }
 
@@ -560,6 +776,50 @@ std::optional<MovieDefinition> buildMovieDefinition(std::span<const std::uint8_t
                                                 std::vector<std::uint8_t>(payload.begin(),
                                                                           payload.end())});
         break;
+      case swf::TagCode::DefineFont:
+      case swf::TagCode::DefineFont2:
+      case swf::TagCode::DefineFont3: {
+        swf::Diagnostic font_diagnostic;
+        auto font = swf::parseDefineFont(tag->code, payload, &font_diagnostic);
+        if (!font) {
+          movie.skipped_characters.push_back(std::move(font_diagnostic));
+          break;
+        }
+        movie.characters.addFont(std::move(*font));
+        break;
+      }
+      case swf::TagCode::DefineFontInfo:
+      case swf::TagCode::DefineFontInfo2: {
+        swf::Diagnostic info_diagnostic;
+        auto info = swf::parseDefineFontInfo(tag->code, payload, &info_diagnostic);
+        if (!info) {
+          movie.skipped_characters.push_back(std::move(info_diagnostic));
+          break;
+        }
+        movie.characters.mergeFontInfo(*info);
+        break;
+      }
+      case swf::TagCode::DefineText:
+      case swf::TagCode::DefineText2: {
+        swf::Diagnostic text_diagnostic;
+        auto text = swf::parseDefineText(tag->code, payload, &text_diagnostic);
+        if (!text) {
+          movie.skipped_characters.push_back(std::move(text_diagnostic));
+          break;
+        }
+        movie.characters.addText(std::move(*text));
+        break;
+      }
+      case swf::TagCode::DefineEditText: {
+        swf::Diagnostic edit_diagnostic;
+        auto edit = swf::parseDefineEditText(payload, &edit_diagnostic);
+        if (!edit) {
+          movie.skipped_characters.push_back(std::move(edit_diagnostic));
+          break;
+        }
+        movie.characters.addEditText(std::move(*edit));
+        break;
+      }
       case swf::TagCode::DefineSprite: {
         swf::Diagnostic sprite_diagnostic;
         auto sprite = swf::parseDefineSprite(payload, &sprite_diagnostic);
@@ -802,6 +1062,32 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
     item.transform =
         zoom * world *
         Mat2D::scaling(static_cast<float>(bitmap->width()), static_cast<float>(bitmap->height()));
+    item.color = color;
+    item.blend = object.blendMode();
+    out.push_back(item);
+    return;
+  }
+
+  if (object.isText()) {
+    const auto& text_object = static_cast<const TextDisplayObject&>(object);
+    const TextRenderResult* rendered = text_object.textRender(scale, characters);
+    if (rendered == nullptr || rendered->surface.empty()) {
+      return;
+    }
+    const TextureHandle handle = textures.texture(text_object.cacheKey(), rendered->surface,
+                                                  backend, text_object.contentVersion());
+    if (handle == kNoTexture) {
+      return;
+    }
+    const auto& bounds = rendered->bounds;
+    const Mat2D placement =
+        Mat2D::translation(static_cast<float>(bounds.xmin) * kTwipsToPixels,
+                           static_cast<float>(bounds.ymin) * kTwipsToPixels) *
+        Mat2D::scaling(static_cast<float>(bounds.width()) * kTwipsToPixels,
+                       static_cast<float>(bounds.height()) * kTwipsToPixels);
+    DrawItem item;
+    item.texture = handle;
+    item.transform = zoom * world * placement;
     item.color = color;
     item.blend = object.blendMode();
     out.push_back(item);

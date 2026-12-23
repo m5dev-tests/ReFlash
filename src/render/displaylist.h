@@ -14,10 +14,12 @@
 #include "render/backend.h"
 #include "render/rasterizer.h"
 #include "render/surface.h"
+#include "render/text.h"
 #include "swf/bitmap_tags.h"
 #include "swf/display_tags.h"
 #include "swf/reader.h"
 #include "swf/shape.h"
+#include "swf/text_tags.h"
 #include "swf/types.h"
 
 namespace reflash {
@@ -33,24 +35,40 @@ class CharacterDictionary {
   void addShape(const swf::Shape& shape);
   void addSprite(swf::SpriteDefinition sprite);
   void addBitmap(swf::DecodedBitmap bitmap);
+  void addFont(swf::Font font);
+  void addText(swf::TextDefinition text);
+  void addEditText(swf::EditTextDefinition edit);
+
+  /// Merges a DefineFontInfo*/DefineFontName payload into an existing font.
+  void mergeFontInfo(const swf::Font& info);
 
   const swf::Shape* findShape(CharacterId id) const;
   const swf::SpriteDefinition* findSprite(CharacterId id) const;
   const Surface* findBitmap(CharacterId id) const;
   const swf::DecodedBitmap* findBitmapInfo(CharacterId id) const;
+  const swf::Font* findFont(CharacterId id) const;
+  const swf::TextDefinition* findText(CharacterId id) const;
+  const swf::EditTextDefinition* findEditText(CharacterId id) const;
 
   std::size_t shapeCount() const noexcept { return shapes_.size(); }
   std::size_t spriteCount() const noexcept { return sprites_.size(); }
   std::size_t bitmapCount() const noexcept { return bitmaps_.size(); }
+  std::size_t fontCount() const noexcept { return fonts_.size(); }
+  std::size_t textCount() const noexcept { return texts_.size(); }
+  std::size_t editTextCount() const noexcept { return edit_texts_.size(); }
   std::size_t size() const noexcept {
-    return shapes_.size() + sprites_.size() + bitmaps_.size();
+    return shapes_.size() + sprites_.size() + bitmaps_.size() + fonts_.size() + texts_.size() +
+           edit_texts_.size();
   }
-  bool empty() const noexcept { return shapes_.empty() && sprites_.empty() && bitmaps_.empty(); }
+  bool empty() const noexcept { return size() == 0; }
 
  private:
   std::unordered_map<CharacterId, swf::Shape> shapes_;
   std::unordered_map<CharacterId, swf::SpriteDefinition> sprites_;
   std::unordered_map<CharacterId, swf::DecodedBitmap> bitmaps_;
+  std::unordered_map<CharacterId, swf::Font> fonts_;
+  std::unordered_map<CharacterId, swf::TextDefinition> texts_;
+  std::unordered_map<CharacterId, swf::EditTextDefinition> edit_texts_;
 };
 
 /// Converts a SWF MATRIX into stage space (translate in twips becomes pixels).
@@ -111,6 +129,7 @@ class DisplayObject {
   virtual bool isMovieClip() const noexcept { return false; }
   virtual bool isShape() const noexcept { return false; }
   virtual bool isBitmap() const noexcept { return false; }
+  virtual bool isText() const noexcept { return false; }
 
   /// Advances this object's own timeline by one frame (containers only).
   virtual void advanceFrame() {}
@@ -223,6 +242,110 @@ class BitmapObject final : public DisplayObject {
   const Surface* bitmap_{nullptr};
   const std::uint32_t* version_{nullptr};
   std::uint16_t cache_key_{0};
+};
+
+/// Shared base for static (`DefineText`) and dynamic (`DefineEditText`) text.
+///
+/// Text is rendered into its own surface and then drawn exactly like a bitmap,
+/// so the texture cache only re-uploads when the content or scale changes.
+class TextDisplayObject : public DisplayObject {
+ public:
+  using DisplayObject::DisplayObject;
+
+  bool isText() const noexcept override { return true; }
+
+  /// Rendered pixels for `scale`, re-using the previous render when neither the
+  /// scale nor the content version changed.
+  const TextRenderResult* textRender(float scale, const CharacterDictionary& characters) const;
+
+  /// Texture cache key: text objects live above the character-id range so they
+  /// never collide with timeline characters.
+  std::uint16_t cacheKey() const noexcept { return cache_key_; }
+  std::uint32_t contentVersion() const noexcept { return version_; }
+
+ protected:
+  /// Re-renders the text; implementations fill in the surface for `scale`.
+  virtual std::optional<TextRenderResult> renderText(float scale,
+                                                     const CharacterDictionary& characters) const = 0;
+
+  /// Invalidates the cached render and the uploaded texture.
+  void markDirty() noexcept {
+    ++version_;
+    rendered_.reset();
+    rendered_scale_ = 0.0f;
+  }
+
+  void setCacheKey(std::uint16_t key) noexcept { cache_key_ = key; }
+
+ private:
+  mutable std::optional<TextRenderResult> rendered_;
+  mutable float rendered_scale_{0.0f};
+  std::uint32_t version_{0};
+  std::uint16_t cache_key_{0};
+};
+
+/// A placed DefineText / DefineText2 character.
+class TextObject final : public TextDisplayObject {
+ public:
+  TextObject(CharacterId character_id, const swf::TextDefinition* text,
+             std::uint16_t cache_key = 0);
+
+  const swf::TextDefinition* definition() const noexcept { return text_; }
+
+ protected:
+  std::optional<TextRenderResult> renderText(float scale,
+                                             const CharacterDictionary& characters) const override;
+
+ private:
+  const swf::TextDefinition* text_{nullptr};
+};
+
+/// A DefineEditText character or a script-created `TextField`.
+///
+/// The definition is mutable because AS3 setters (`text`, `textColor`,
+/// `wordWrap`, ...) change it; every setter bumps the content version so the
+/// texture is re-uploaded on the next render.
+class EditTextObject final : public TextDisplayObject {
+ public:
+  EditTextObject(CharacterId character_id, swf::EditTextDefinition definition,
+                 std::uint16_t cache_key = 0);
+
+  const swf::EditTextDefinition& definition() const noexcept { return definition_; }
+  const std::string& text() const noexcept { return text_; }
+
+  void setText(std::string text);
+  void setTextColor(Rgba8 color);
+  void setTextHeight(std::uint16_t height);
+  void setWordWrap(bool word_wrap);
+  void setMultiline(bool multiline);
+  void setBorder(bool border);
+  void setBorderColor(Rgba8 color);
+  void setBackground(bool background);
+  void setBackgroundColor(Rgba8 color);
+  void setAlign(swf::TextAlign align);
+  void setFontId(std::uint16_t font_id);
+  void setUseOutlines(bool use_outlines);
+  void setSize(float width_px, float height_px);
+
+  bool border() const noexcept { return border_; }
+  bool background() const noexcept { return background_; }
+  Rgba8 borderColor() const noexcept { return border_color_; }
+  Rgba8 backgroundColor() const noexcept { return background_color_; }
+
+  /// Width of the laid-out text in twips (AS3 `textWidth`).
+  std::int32_t measuredTextWidth(const CharacterDictionary& characters) const;
+
+ protected:
+  std::optional<TextRenderResult> renderText(float scale,
+                                             const CharacterDictionary& characters) const override;
+
+ private:
+  swf::EditTextDefinition definition_{};
+  std::string text_;
+  bool border_{false};
+  bool background_{false};
+  Rgba8 border_color_{0, 0, 0, 255};
+  Rgba8 background_color_{255, 255, 255, 255};
 };
 
 /// Called for every display object the timeline creates, right after its own

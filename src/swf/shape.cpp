@@ -74,6 +74,73 @@ class ShapeParser {
     return shape;
   }
 
+  /// Glyph variant: records only, one synthetic white fill style.
+  std::optional<Shape> parseGlyph(Diagnostic* diagnostic, std::size_t* consumed) {
+    Shape shape;
+    shape.version = version_;
+    stage_ = "glyph records";
+    readShapeRecords(shape, 0, 0);
+    if (failed_) {
+      if (diagnostic != nullptr) {
+        *diagnostic = diag_;
+      }
+      return std::nullopt;
+    }
+    if (consumed != nullptr) {
+      *consumed = bits_.bytePosition();
+    }
+
+    FillStyle fill;
+    fill.type = FillType::Solid;
+    fill.color = Rgba{255, 255, 255, 255};
+    shape.fill_styles.push_back(fill);
+    for (auto& record : shape.records) {
+      if (auto* change = std::get_if<StyleChangeRecord>(&record)) {
+        change->has_fill0 = true;
+        change->fill0 = 1;
+      }
+    }
+    shape.bounds = glyphBounds(shape.records);
+    return shape;
+  }
+
+  static Rect glyphBounds(const std::vector<ShapeRecord>& records) {
+    Rect bounds{};
+    bool any = false;
+    const auto extend = [&bounds, &any](std::int32_t x, std::int32_t y) {
+      if (!any) {
+        bounds = Rect{x, x, y, y};
+        any = true;
+        return;
+      }
+      bounds.xmin = std::min(bounds.xmin, x);
+      bounds.xmax = std::max(bounds.xmax, x);
+      bounds.ymin = std::min(bounds.ymin, y);
+      bounds.ymax = std::max(bounds.ymax, y);
+    };
+    std::int32_t x = 0;
+    std::int32_t y = 0;
+    for (const auto& record : records) {
+      if (const auto* change = std::get_if<StyleChangeRecord>(&record)) {
+        if (change->has_move_to) {
+          x = change->move_x;
+          y = change->move_y;
+          extend(x, y);
+        }
+      } else if (const auto* edge = std::get_if<StraightEdgeRecord>(&record)) {
+        x += edge->dx;
+        y += edge->dy;
+        extend(x, y);
+      } else if (const auto* curve = std::get_if<CurvedEdgeRecord>(&record)) {
+        extend(x + curve->control_dx, y + curve->control_dy);
+        x += curve->anchor_dx;
+        y += curve->anchor_dy;
+        extend(x, y);
+      }
+    }
+    return bounds;
+  }
+
  private:
   bool fail() {
     diag_ = Diagnostic{std::string{"truncated or malformed "} + std::string{stage_},
@@ -396,6 +463,12 @@ std::optional<Shape> parseShape(std::span<const std::uint8_t> data, ShapeVersion
                                 Diagnostic* diagnostic) {
   ShapeParser parser{data, version};
   return parser.parse(diagnostic);
+}
+
+std::optional<Shape> parseGlyphShape(std::span<const std::uint8_t> data, std::size_t* consumed,
+                                     Diagnostic* diagnostic) {
+  ShapeParser parser{data, ShapeVersion::V2};
+  return parser.parseGlyph(diagnostic, consumed);
 }
 
 std::optional<Shape> parseShape(std::span<const std::uint8_t> data, TagCode code,

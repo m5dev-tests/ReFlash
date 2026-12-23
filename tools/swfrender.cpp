@@ -13,6 +13,7 @@
 #include "avm/avm2/interp.h"
 #include "avm/native/bitmap_natives.h"
 #include "avm/native/display_natives.h"
+#include "avm/native/text_natives.h"
 #include "render/backend.h"
 #include "render/displaylist.h"
 #include "render/rasterizer.h"
@@ -88,12 +89,18 @@ int renderFrames(const swf::Reader& reader, const Options& options) {
 
   reflash::Stage stage(*movie);
   stage.setScale(options.scale);
+  // Device text prefers a real system font in the player; tests keep the
+  // deterministic built-in font.
+  if (reflash::deviceFontHasFreetype()) {
+    reflash::setDeviceFontMode(reflash::DeviceFontMode::System);
+  }
 
   // Compile the first DoABC block so timeline scripts can drive the clip.
   std::optional<swf::AbcFile> abc;
   std::unique_ptr<reflash::avm2::Vm> vm;
   std::unique_ptr<reflash::avm2::DisplayBridge> bridge;
   std::unique_ptr<reflash::avm2::BitmapBridge> bitmaps;
+  std::unique_ptr<reflash::avm2::TextBridge> text;
   if (!movie->abc_blocks.empty()) {
     const auto& block = movie->abc_blocks.front();
     abc = swf::parseAbcFromTag(block.code, block.payload, &diagnostic);
@@ -109,6 +116,8 @@ int renderFrames(const swf::Reader& reader, const Options& options) {
       bridge->install();
       bitmaps = std::make_unique<reflash::avm2::BitmapBridge>(*vm, *bridge, stage);
       bitmaps->install();
+      text = std::make_unique<reflash::avm2::TextBridge>(*vm, *bridge, stage);
+      text->install();
       bridge->bindDocumentClass();
       for (std::size_t i = 0; i < abc->scripts.size(); ++i) {
         const auto result = vm->runScript(static_cast<std::uint32_t>(i));

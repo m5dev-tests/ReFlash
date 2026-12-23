@@ -96,7 +96,9 @@ bool ScriptObject::tryGetProperty(MethodEnv* env, StringId name, Atom& out) {
 
 bool ScriptObject::trySetProperty(MethodEnv* env, StringId name, Atom value) {
   if (traits_ != nullptr) {
-    for (std::uint32_t i = 0; i < traits_->totalSlots(); ++i) {
+    // Derived slots shadow inherited ones, and they sit at higher absolute
+    // indices, so walk backwards to find the most specific match first.
+    for (std::uint32_t i = traits_->totalSlots(); i-- > 0;) {
       const auto* slot = traits_->slotAt(i);
       if (slot == nullptr || slot->name != name) {
         continue;
@@ -127,7 +129,7 @@ bool ScriptObject::trySetProperty(MethodEnv* env, StringId name, Atom value) {
 
 bool ScriptObject::initProperty(StringId name, Atom value) {
   if (traits_ != nullptr) {
-    for (std::uint32_t i = 0; i < traits_->totalSlots(); ++i) {
+    for (std::uint32_t i = traits_->totalSlots(); i-- > 0;) {
       const auto* slot = traits_->slotAt(i);
       if (slot != nullptr && slot->name == name) {
         setSlotValue(i, value);
