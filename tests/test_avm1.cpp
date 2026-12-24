@@ -1276,6 +1276,57 @@ void testSwappedDoubleConstant() {
   CHECK(half.asDouble() == 0.5);
 }
 
+void testSwapDepthsWidensBeyond16Bits() {
+  // Depths are int32: script depths run to 1048575, so a uint16 cast used to
+  // wrap 218518 to 21910 and 100000 to 34464, inverting the stacking order.
+  auto tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{9, 9, 9, 255});
+  auto place_spec = PlaceSpec{};
+  place_spec.depth = 1;
+  place_spec.character_id = 2;
+  appendTags(tags, tagPlaceObject2(place_spec));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  auto& root = fixture.stage->root();
+  root.rebuild();
+
+  auto* lower = dynamic_cast<reflash::MovieClipObject*>(
+      runtime.resolveClip(runtime.createEmptyMovieClip(root, "lower", 10)));
+  auto* upper = dynamic_cast<reflash::MovieClipObject*>(
+      runtime.resolveClip(runtime.createEmptyMovieClip(root, "upper", 11)));
+  CHECK(lower != nullptr && upper != nullptr);
+  if (lower == nullptr || upper == nullptr) {
+    return;
+  }
+
+  // Nothing occupies the target depths, so each just moves there. Ordering by
+  // the true int32 values (100000 < 218518) keeps `upper` on top.
+  runtime.swapDepths(*lower, 100000);
+  runtime.swapDepths(*upper, 218518);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(lower->depth() == 100000);
+  CHECK(upper->depth() == 218518);
+  CHECK(root.childAtDepth(100000) == lower);
+  CHECK(root.childAtDepth(218518) == upper);
+  CHECK(root.childAt(1) == lower);
+  CHECK(root.childAt(2) == upper);
+
+  // swapDepths at an occupied depth exchanges the two depths, then re-sorts.
+  runtime.swapDepths(*upper, 100000);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(upper->depth() == 100000);
+  CHECK(lower->depth() == 218518);
+  CHECK(root.childAt(1) == upper);
+  CHECK(root.childAt(2) == lower);
+}
+
 int main() {
   testDoActionParsing();
   testClipActionsParsing();
@@ -1296,6 +1347,7 @@ int main() {
   testScriptOnEnterFrameTicksWhenStopped();
   testAttachedClipTicksAndRunsLaterFrames();
   testScriptCreatedClipCanBeRemovedAtRootDepth();
+  testSwapDepthsWidensBeyond16Bits();
   testSetVariablePutsValueOnTop();
   testRuntimeTargetResolution();
   testGetTimerCountsMovieTime();

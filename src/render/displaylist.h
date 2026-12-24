@@ -133,8 +133,8 @@ class DisplayObject {
 
   CharacterId characterId() const noexcept { return character_id_; }
 
-  std::uint16_t depth() const noexcept { return depth_; }
-  void setDepth(std::uint16_t depth) noexcept { depth_ = depth; }
+  std::int32_t depth() const noexcept { return depth_; }
+  void setDepth(std::int32_t depth) noexcept { depth_ = depth; }
 
   const std::string& name() const noexcept { return name_; }
   void setName(std::string name) { name_ = std::move(name); }
@@ -212,7 +212,7 @@ class DisplayObject {
   friend class DisplayObjectContainer;
 
   CharacterId character_id_{0};
-  std::uint16_t depth_{0};
+  std::int32_t depth_{0};
   std::string name_;
   Mat2D transform_{};
   ColorTransform color_{};
@@ -250,11 +250,15 @@ class DisplayObjectContainer : public DisplayObject {
   std::unique_ptr<DisplayObject> removeChild(const DisplayObject* child);
 
   /// Removes the child at `depth` (Flash allows exactly one per depth).
-  std::unique_ptr<DisplayObject> removeChildAtDepth(std::uint16_t depth);
+  std::unique_ptr<DisplayObject> removeChildAtDepth(std::int32_t depth);
 
-  DisplayObject* childAtDepth(std::uint16_t depth) const;
+  DisplayObject* childAtDepth(std::int32_t depth) const;
   DisplayObject* childByName(std::string_view name) const;
   DisplayObject* childAt(std::size_t index) const;
+
+  /// Restores depth order after a script changed a child's depth (swapDepths);
+  /// addChild keeps the list sorted on insertion but setDepth does not reorder.
+  void sortChildren();
 
   void removeAllChildren();
   void reserveChildren(std::size_t count) { children_.reserve(count); }

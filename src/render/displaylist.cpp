@@ -321,7 +321,7 @@ std::unique_ptr<DisplayObject> DisplayObjectContainer::removeChild(const Display
   return owned;
 }
 
-std::unique_ptr<DisplayObject> DisplayObjectContainer::removeChildAtDepth(std::uint16_t depth) {
+std::unique_ptr<DisplayObject> DisplayObjectContainer::removeChildAtDepth(std::int32_t depth) {
   for (auto it = children_.begin(); it != children_.end(); ++it) {
     if ((*it)->depth() == depth) {
       auto owned = std::move(*it);
@@ -336,7 +336,7 @@ std::unique_ptr<DisplayObject> DisplayObjectContainer::removeChildAtDepth(std::u
   return nullptr;
 }
 
-DisplayObject* DisplayObjectContainer::childAtDepth(std::uint16_t depth) const {
+DisplayObject* DisplayObjectContainer::childAtDepth(std::int32_t depth) const {
   for (const auto& child : children_) {
     if (child->depth() == depth) {
       return child.get();
@@ -356,6 +356,14 @@ DisplayObject* DisplayObjectContainer::childByName(std::string_view name) const 
 
 DisplayObject* DisplayObjectContainer::childAt(std::size_t index) const {
   return index < children_.size() ? children_[index].get() : nullptr;
+}
+
+void DisplayObjectContainer::sortChildren() {
+  std::stable_sort(children_.begin(), children_.end(),
+                   [](const std::unique_ptr<DisplayObject>& a,
+                      const std::unique_ptr<DisplayObject>& b) {
+                     return a->depth() < b->depth();
+                   });
 }
 
 void DisplayObject::setFilters(std::vector<swf::Filter> filters) {

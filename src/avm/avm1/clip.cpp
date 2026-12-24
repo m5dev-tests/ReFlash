@@ -1537,7 +1537,7 @@ bool Runtime::loadMovieIntoLevel(std::string_view url, int level) {
                                                   movie_->frame_count, &movie_->frame_labels, 0);
     clip->setName(name);
     // Levels stack above ordinary depths (Flash reserves 16384 and up).
-    clip->setDepth(static_cast<std::uint16_t>(16384 + std::min(level, 100)));
+    clip->setDepth(16384 + std::min(level, 100));
     clip->setPlaceHook(stage_->placeHookRef());
     clip->setFrameScriptHook(this);
     clip->markScriptCreated();
@@ -1819,12 +1819,11 @@ Atom Runtime::clipMethod(DisplayObject& clip, std::string_view name) {
     });
   }
   if (name == "swapDepths") {
-    return bind("swapDepths", [target](Runtime&, Atom, std::span<const Atom> args) {
+    return bind("swapDepths", [target](Runtime& runtime, Atom, std::span<const Atom> args) {
       if (args.empty()) {
         return Atom::undefined();
       }
-      const auto depth = static_cast<std::uint16_t>(std::max<std::int32_t>(1, args[0].toInt32()));
-      target->setDepth(depth);
+      runtime.swapDepths(*target, args[0].toInt32());
       return Atom::undefined();
     });
   }
@@ -2132,7 +2131,7 @@ Atom Runtime::attachMovie(DisplayObject& parent, std::string_view export_name,
 
   auto clip = std::make_unique<MovieClipObject>(character_id, *dictionary, *sprite);
   clip->setName(std::string{instance_name});
-  clip->setDepth(static_cast<std::uint16_t>(std::clamp<std::int32_t>(depth, 1, 16384)));
+  clip->setDepth(std::clamp<std::int32_t>(depth, 1, 16384));
   clip->setPlaceHook(stage_->placeHookRef());
   clip->markScriptCreated();
   DisplayObject* raw = container->addChild(std::move(clip));
@@ -2140,7 +2139,7 @@ Atom Runtime::attachMovie(DisplayObject& parent, std::string_view export_name,
   // frame-script hook, so the attached clip's later frames, DoAction blocks and
   // onEnterFrame handlers tick like any other clip.
   swf::PlaceObjectTag place;
-  place.depth = raw->depth();
+  place.depth = static_cast<std::uint16_t>(raw->depth());
   place.character_id = character_id;
   place.has_character = true;
   const PlaceHook* hook = stage_->placeHookRef();
@@ -2163,11 +2162,31 @@ Atom Runtime::createEmptyMovieClip(DisplayObject& parent, std::string name, std:
       parent.dictionary() != nullptr ? parent.dictionary() : &movie_->characters;
   auto clip = std::make_unique<MovieClipObject>(*dictionary, &empty_frames_, 1, nullptr);
   clip->setName(std::move(name));
-  clip->setDepth(static_cast<std::uint16_t>(std::clamp<std::int32_t>(depth, 1, 16384)));
+  clip->setDepth(std::clamp<std::int32_t>(depth, 1, 16384));
   clip->setFrameScriptHook(this);
   clip->setPlaceHook(stage_->placeHookRef());
   clip->markScriptCreated();
   return clipValue(*container->addChild(std::move(clip)));
+}
+
+void Runtime::swapDepths(DisplayObject& clip, std::int32_t depth) {
+  DisplayObject* parent = clip.parent();
+  if (parent == nullptr || !parent->isContainer()) {
+    return;
+  }
+  auto* container = static_cast<DisplayObjectContainer*>(parent);
+  // Flash allows script depths 0..1048575; negative values belong to timeline
+  // placements, so clamp rather than wrap.
+  const std::int32_t target = std::clamp<std::int32_t>(depth, 0, 1048575);
+  if (DisplayObject* occupant = container->childAtDepth(target);
+      occupant != nullptr && occupant != &clip) {
+    const std::int32_t previous = clip.depth();
+    occupant->setDepth(previous);
+    clip.setDepth(target);
+  } else if (occupant != &clip) {
+    clip.setDepth(target);
+  }
+  container->sortChildren();
 }
 
 void Runtime::removeMovieClip(DisplayObject& clip) {
@@ -2175,7 +2194,11 @@ void Runtime::removeMovieClip(DisplayObject& clip) {
   if (parent == nullptr || !parent->isContainer()) {
     return;
   }
-  if (parent == root_ && !clip.isScriptCreated()) {
+  // Flash protects timeline depths (negative); our timeline placements use
+  // positive 1-based depths, so the script-created flag is what tells a
+  // removable instance from a timeline one. That holds at any level, not just
+  // for the root timeline.
+  if (!clip.isScriptCreated()) {
     warn("removeMovieClip: cannot remove a timeline-placed clip");
     return;
   }

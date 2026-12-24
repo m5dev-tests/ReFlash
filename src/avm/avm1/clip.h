@@ -265,6 +265,10 @@ class Runtime : public FrameScriptSink {
                    std::string instance_name, std::int32_t depth);
   /// createEmptyMovieClip: a script-owned clip with an empty timeline.
   Atom createEmptyMovieClip(DisplayObject& parent, std::string name, std::int32_t depth);
+  /// swapDepths: moves `clip` to `depth`, swapping with whatever clip already
+  /// occupies it. Depth is kept as int32 (script depths run to 1048575), so a
+  /// large depth no longer wraps through 16 bits.
+  void swapDepths(DisplayObject& clip, std::int32_t depth);
   /// removeMovieClip: detaches `clip` from its parent.
   void removeMovieClip(DisplayObject& clip);
 
