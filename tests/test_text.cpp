@@ -522,8 +522,11 @@ void testStaticTextRendersInk() {
   FontSpec font = squareFont(1, 800, 800);
   TextRunSpec run;
   run.glyphs = {{0, 800}};
-  run.y_offset = 400;
-  // 50 x 25 pixels; the baseline sits 20 px down, the glyph is 15.6 px tall.
+  // y_offset is the top of the line; the baseline is one ascent below it
+  // (0.8 em = 320 twips for this 400-twip font), so 72 puts the 15.6 px glyph
+  // at y 4..20 inside the 25 px box.
+  run.y_offset = 72;
+  // 50 x 25 pixels; the glyph is 15.6 px tall.
   const auto tags = concat({tagDefineFont2(font, false),
                             tagDefineText(10, swf::Rect{0, 1000, 0, 500}, {run}, false),
                             placeObject2(10, 1), reflash::test::tagShowFrame()});
@@ -553,6 +556,39 @@ void testStaticTextRendersInk() {
   CHECK(near(red.width(), 12, 2));
   CHECK(near(red.min_x, 0, 2));
   CHECK(near(red.min_y, 4, 3));
+}
+
+/// Regression: glyph ink that sits above the baseline must not be clipped away
+/// when the line starts at the top of the box (y_offset 0).
+void testStaticTextLineTopKeepsInk() {
+  std::printf("static text keeps ink above the baseline\n");
+  FontSpec font = squareFont(1, 800, 800);
+  TextRunSpec run;
+  run.glyphs = {{0, 800}};
+  run.y_offset = 0;
+  const auto tags = concat({tagDefineFont2(font, false),
+                            tagDefineText(10, swf::Rect{0, 1000, 0, 500}, {run}, false),
+                            placeObject2(10, 1), reflash::test::tagShowFrame()});
+  const auto movie_bytes = reflash::test::buildMovie(kStage, 24.0f, 1, tags);
+  const auto reader = swf::Reader::open(movie_bytes);
+  CHECK(reader.has_value());
+  if (!reader) {
+    return;
+  }
+  const auto movie = reflash::buildMovieDefinition(*reader);
+  CHECK(movie.has_value());
+  if (!movie) {
+    return;
+  }
+  reflash::Stage stage(*movie);
+  reflash::BackendSW backend;
+  stage.render(backend);
+  const InkBox red = inkBoxOfColour(stage.surface(), kRed);
+  CHECK(!red.empty());
+  // The whole 15.6 px glyph is drawn, starting at the top of the box.
+  CHECK(near(red.height(), 16, 2));
+  CHECK(red.min_y >= 0);
+  CHECK(near(red.min_y, 1, 3));
 }
 
 void testStaticTextAdvances() {
@@ -675,6 +711,23 @@ reflash::TextRenderResult renderEdit(const swf::EditTextDefinition& edit,
   const auto rendered = reflash::renderEditText(
       edit, body, [](std::uint16_t) { return static_cast<const swf::Font*>(nullptr); }, options);
   return rendered.value_or(reflash::TextRenderResult{});
+}
+
+/// Regression: UTF-8 bodies are laid out per codepoint, not per byte.
+void testEditTextUtf8Codepoints() {
+  std::printf("EditText lays out UTF-8 codepoints\n");
+  swf::EditTextDefinition edit;
+  edit.bounds = swf::Rect{0, 1000, 0, 1000};  // 50 x 50 pixels
+  edit.font_height = 200;                     // 10 px -> 2 px cells, 8 px advance
+  edit.text_color = swf::Rgba{0, 0, 0, 255};
+
+  const InkBox ascii = inkBox(renderEdit(edit, "AB").surface);
+  const InkBox wide = inkBox(renderEdit(edit, "\xE3\x81\x82\xE3\x81\x82").surface);
+  CHECK(!ascii.empty());
+  CHECK(!wide.empty());
+  // Two codepoints occupy the same width as two ASCII characters; per-byte
+  // layout would make the Japanese pair three times as wide.
+  CHECK(near(wide.width(), ascii.width(), 2));
 }
 
 void testEditTextAlignment() {
@@ -902,10 +955,12 @@ int main() {
   testDefineFontInfoMerge();
   testDefineTextParsing();
   testStaticTextRendersInk();
+  testStaticTextLineTopKeepsInk();
   testStaticTextAdvances();
   testDefineText2AlphaAndFont3Scale();
   testDefineEditTextParsing();
   testEditTextAlignment();
+  testEditTextUtf8Codepoints();
   testEditTextWordWrap();
   testEditTextBorder();
   testTextFieldNatives();

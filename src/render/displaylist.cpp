@@ -1311,6 +1311,8 @@ Stage::Stage(const MovieDefinition& movie)
       surface_(std::max(1, static_cast<int>(std::lround(movie.frame_size.widthPx()))),
                std::max(1, static_cast<int>(std::lround(movie.frame_size.heightPx()))),
                movie.background),
+      movie_width_(std::max(1, static_cast<int>(std::lround(movie.frame_size.widthPx())))),
+      movie_height_(std::max(1, static_cast<int>(std::lround(movie.frame_size.heightPx())))),
       background_(movie.background) {
   root_.setPlaceHook(&place_hook_);
   root_.enterFrame(1);
@@ -1324,6 +1326,22 @@ void Stage::setScale(float scale) {
   }
   scale_ = scale;
   // Rasters are re-made at the new scale; the old textures are released later.
+  textures_.clear();
+}
+
+void Stage::setPixelScale(float scale) {
+  if (!(scale > 0.0f)) {
+    return;
+  }
+  setScale(scale);
+  const int width =
+      std::max(1, static_cast<int>(std::lround(static_cast<float>(movie_width_) * scale)));
+  const int height =
+      std::max(1, static_cast<int>(std::lround(static_cast<float>(movie_height_) * scale)));
+  if (width == surface_.width() && height == surface_.height()) {
+    return;
+  }
+  surface_ = Surface{width, height, background_};
   textures_.clear();
 }
 

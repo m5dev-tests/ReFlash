@@ -134,6 +134,17 @@ void addStraightRect(swf::Shape& shape, int x0, int y0, int x1, int y1, int fill
   shape.records.emplace_back(edge(0, y0 - y1));
 }
 
+/// Same rectangle traced the other way round, which is how SWF shapes punch
+/// holes under the non-zero winding rule.
+void addStraightRectReversed(swf::Shape& shape, int x0, int y0, int x1, int y1,
+                             int fill0 = 1) {
+  shape.records.emplace_back(moveTo(x0, y0, fill0, -1));
+  shape.records.emplace_back(edge(0, y1 - y0));
+  shape.records.emplace_back(edge(x1 - x0, 0));
+  shape.records.emplace_back(edge(0, y0 - y1));
+  shape.records.emplace_back(edge(x0 - x1, 0));
+}
+
 reflash::RasterResult raster(const swf::Shape& shape, reflash::RasterOptions options = {}) {
   const auto result = reflash::rasterizeShape(shape, options);
   CHECK(result.has_value());
@@ -303,21 +314,28 @@ void testCurvedCircle() {
   CHECK(area > expected * 0.93 && area < expected * 1.12);
 }
 
-void testEvenOddHole() {
-  auto shape = makeShape(swf::Rect{0, 2000, 0, 2000});  // 100 x 100 px
-  addSolidFill(shape, kRed);
-  addStraightRect(shape, 0, 0, 2000, 2000);
-  // Second contour in the same style, wound the same way: only the even-odd
-  // rule turns it into a hole.
-  addStraightRect(shape, 500, 500, 1500, 1500);
+void testWindingRule() {
+  // SWF fills use the non-zero winding rule, so only a contour wound against
+  // the outer one becomes a hole.
+  auto solid = makeShape(swf::Rect{0, 2000, 0, 2000});  // 100 x 100 px
+  addSolidFill(solid, kRed);
+  addStraightRect(solid, 0, 0, 2000, 2000);
+  addStraightRect(solid, 500, 500, 1500, 1500);
+  const auto filled = raster(solid);
+  CHECK(filled.surface.getPixel(50, 50) == kRed);  // same winding: stays filled
+  CHECK(visiblePixels(filled.surface) > 9900);
 
-  const auto flattened = reflash::flattenShape(shape);
+  auto holed = makeShape(swf::Rect{0, 2000, 0, 2000});
+  addSolidFill(holed, kRed);
+  addStraightRect(holed, 0, 0, 2000, 2000);
+  addStraightRectReversed(holed, 500, 500, 1500, 1500);
+  const auto flattened = reflash::flattenShape(holed);
   CHECK(flattened.fills.size() == 1);
   if (flattened.fills.size() == 1) {
     CHECK(flattened.fills[0].subpaths.size() == 2);
   }
 
-  const auto result = raster(shape);
+  const auto result = raster(holed);
   CHECK(result.surface.getPixel(50, 50).a == 0);  // hole interior is empty
   CHECK(result.surface.getPixel(10, 50) == kRed);
   CHECK(result.surface.getPixel(50, 10) == kRed);
@@ -565,7 +583,7 @@ int main() {
   testSolidRectangle();
   testSolidTriangle();
   testCurvedCircle();
-  testEvenOddHole();
+  testWindingRule();
   testLinearGradient();
   testRadialGradient();
   testStroke();

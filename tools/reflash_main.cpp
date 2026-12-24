@@ -16,7 +16,7 @@ void printUsage(const char* program) {
       "usage: %s <movie.swf> [options]\n"
       "\n"
       "options:\n"
-      "  --scale N          integer zoom (default 1; 0 fits the window)\n"
+      "  --scale N          device pixels per SWF pixel, e.g. 1.5 (default 1)\n"
       "  --size WxH         window size in pixels\n"
       "  --fps N            playback rate override\n"
       "  --frames N         stop after N frames (0 = run until quit)\n"
@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (arg == "--scale") {
-      options.scale = parseInt(next("--scale")).value_or(1);
+      options.scale = std::strtod(next("--scale"), nullptr);
     } else if (arg == "--size") {
       const std::string size = next("--size");
       const auto x = size.find('x');

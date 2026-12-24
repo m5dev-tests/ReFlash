@@ -668,6 +668,13 @@ class Stage {
   float scale() const noexcept { return scale_; }
   void setScale(float scale);
 
+  /// Renders `scale` device pixels per SWF pixel: the surface grows to match so
+  /// content stays 1:1 instead of being stretched after the fact.
+  void setPixelScale(float scale);
+  /// Movie size in SWF pixels, independent of the render scale.
+  int movieWidth() const noexcept { return movie_width_; }
+  int movieHeight() const noexcept { return movie_height_; }
+
   void setPlaceHook(PlaceHook hook) { place_hook_ = std::move(hook); }
   /// Hook currently installed (clips copy the pointer when they are created).
   const PlaceHook* placeHookRef() const noexcept { return &place_hook_; }
@@ -691,6 +698,8 @@ class Stage {
   const MovieDefinition* movie_{nullptr};
   MovieClipObject root_;
   Surface surface_;
+  int movie_width_{0};
+  int movie_height_{0};
   Rgba8 background_{255, 255, 255, 255};
   float scale_{1.0f};
   TextureCache textures_;

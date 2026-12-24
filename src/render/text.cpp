@@ -91,15 +91,16 @@ constexpr std::string_view kTinyGlyphs[] = {
 
 constexpr std::string_view kUnknownGlyph = "75757";
 
-std::string_view tinyGlyph(char ch) {
-  unsigned code = static_cast<unsigned char>(ch);
+/// Built-in glyph for a codepoint; anything outside printable ASCII shows the
+/// unknown box rather than a byte's low bits.
+std::string_view tinyGlyphForCode(std::uint32_t code) {
   if (code >= 'a' && code <= 'z') {
     code -= 'a' - 'A';
   }
-  if (code < 32 || code > 96) {
+  if (code < 32u || code > 126u) {
     return kUnknownGlyph;
   }
-  return kTinyGlyphs[code - 32];
+  return kTinyGlyphs[code - 32u];
 }
 
 /// Composites `src` onto `dst` with its top-left corner at (dx, dy).
@@ -145,24 +146,45 @@ int tinyCellPixels(float font_height_px) {
 
 #if REFLASH_HAVE_FREETYPE
 /// System TTF/OTF discovered at runtime; empty when the machine has none.
-std::string findSystemFont() {
-  static const std::string path = [] {
-    static const char* const candidates[] = {
+/// `wide` asks for a face with Japanese coverage (CJK first, Latin as fallback).
+std::string findSystemFont(bool wide) {
+  static const std::array<std::string, 2> paths = [] {
+    static const char* const latin[] = {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
     };
-    for (const char* candidate : candidates) {
+    static const char* const cjk[] = {
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJKjp-Regular.otf",
+        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+        "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+        "/usr/share/fonts/truetype/ipafont-gothic/ipag.ttf",
+        "/usr/share/fonts/truetype/vlgothic/VL-Gothic-Regular.ttf",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    };
+    std::array<std::string, 2> found{};
+    for (const char* candidate : cjk) {
       std::error_code error;
       if (std::filesystem::exists(candidate, error) && !error) {
-        return std::string{candidate};
+        found[1] = candidate;
+        break;
       }
     }
-    return std::string{};
+    for (const char* candidate : latin) {
+      std::error_code error;
+      if (std::filesystem::exists(candidate, error) && !error) {
+        found[0] = candidate;
+        break;
+      }
+    }
+    return found;
   }();
-  return path;
+  return paths[wide ? 1 : 0];
 }
 
 /// One FreeType face per pixel size, reused across frames.
@@ -170,12 +192,13 @@ struct FaceCache {
   FT_Library library{nullptr};
   FT_Face face{nullptr};
   int pixel_size{0};
+  bool wide_face{false};
   bool initialised{false};
   bool usable{false};
 
   FaceCache() {
     initialised = FT_Init_FreeType(&library) == 0;
-    usable = initialised && !findSystemFont().empty();
+    usable = initialised && (!findSystemFont(false).empty() || !findSystemFont(true).empty());
   }
 
   ~FaceCache() {
@@ -187,18 +210,19 @@ struct FaceCache {
     }
   }
 
-  FT_Face faceFor(int pixels) {
+  FT_Face faceFor(int pixels, bool wide) {
     if (!usable || pixels <= 0) {
       return nullptr;
     }
-    if (face != nullptr && pixel_size == pixels) {
+    if (face != nullptr && pixel_size == pixels && wide_face == wide) {
       return face;
     }
     if (face != nullptr) {
       FT_Done_Face(face);
       face = nullptr;
     }
-    if (FT_New_Face(library, findSystemFont().c_str(), 0, &face) != 0) {
+    const std::string path = findSystemFont(wide);
+    if (path.empty() || FT_New_Face(library, path.c_str(), 0, &face) != 0) {
       face = nullptr;
       usable = false;
       return nullptr;
@@ -210,6 +234,7 @@ struct FaceCache {
       return nullptr;
     }
     pixel_size = pixels;
+    wide_face = wide;
     return face;
   }
 };
@@ -220,11 +245,73 @@ FaceCache& faceCache() {
 }
 #endif
 
+/// Decodes UTF-8 into codepoints; malformed bytes become U+FFFD so a broken
+/// stream still advances instead of collapsing the line.
+std::vector<std::uint32_t> decodeUtf8(std::string_view text) {
+  std::vector<std::uint32_t> codes;
+  codes.reserve(text.size());
+  for (std::size_t i = 0; i < text.size();) {
+    const auto lead = static_cast<unsigned char>(text[i]);
+    std::size_t length = 0;
+    std::uint32_t code = 0;
+    if (lead < 0x80) {
+      code = lead;
+      length = 1;
+    } else if ((lead & 0xE0) == 0xC0) {
+      code = lead & 0x1Fu;
+      length = 2;
+    } else if ((lead & 0xF0) == 0xE0) {
+      code = lead & 0x0Fu;
+      length = 3;
+    } else if ((lead & 0xF8) == 0xF0) {
+      code = lead & 0x07u;
+      length = 4;
+    }
+    bool valid = length > 0 && i + length <= text.size();
+    for (std::size_t k = 1; valid && k < length; ++k) {
+      const auto continuation = static_cast<unsigned char>(text[i + k]);
+      if ((continuation & 0xC0) != 0x80) {
+        valid = false;
+      } else {
+        code = (code << 6) | (continuation & 0x3Fu);
+      }
+    }
+    if (!valid) {
+      codes.push_back(0xFFFDu);
+      ++i;
+      continue;
+    }
+    codes.push_back(code);
+    i += length;
+  }
+  return codes;
+}
+
+/// True when the body holds anything the built-in 3x5 ASCII font cannot draw.
+bool needsWideChars(std::string_view text) {
+  for (const char byte : text) {
+    if (static_cast<unsigned char>(byte) >= 0x80) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Full-width (CJK) codepoints advance a whole em, Latin ones about 0.6 em.
+bool isWideCode(std::uint32_t code) {
+  return (code >= 0x1100u && code <= 0x115Fu) || (code >= 0x2E80u && code <= 0xA4CFu) ||
+         (code >= 0xAC00u && code <= 0xD7A3u) || (code >= 0xF900u && code <= 0xFAFFu) ||
+         (code >= 0xFE30u && code <= 0xFE4Fu) || (code >= 0xFF00u && code <= 0xFF60u) ||
+         (code >= 0xFFE0u && code <= 0xFFE6u) || code >= 0x20000u;
+}
+
 /// Everything needed to measure and draw one text body, whichever font backend
 /// is in use. Measuring and drawing share it so wrapping matches the pixels.
 struct TextMetrics {
   bool outlines{false};
   bool freetype{false};
+  /// Prefer a CJK-capable system face (non-ASCII bodies).
+  bool wide{false};
   const swf::Font* font{nullptr};
   float em{1024.0f};
   std::uint16_t height_twips{240};
@@ -233,13 +320,13 @@ struct TextMetrics {
   float line_height_px{14.0f};
   float ascent_px{10.0f};
 
-  /// Advance after `ch`, in pixels.
-  float advanceFor(char ch) const {
+  /// Advance after `code`, in pixels.
+  float advanceFor(std::uint32_t code) const {
     if (freetype) {
-      return height_px * 0.6f;
+      return isWideCode(code) ? height_px : height_px * 0.6f;
     }
     if (outlines && font != nullptr) {
-      const auto glyph = font->glyphForCode(static_cast<unsigned char>(ch));
+      const auto glyph = font->glyphForCode(code);
       const auto advance = glyph ? font->advanceFor(*glyph) : font->advanceFor(0);
       return static_cast<float>(advance) * height_px / em;
     }
@@ -249,7 +336,7 @@ struct TextMetrics {
   /// Draws `ch` with its pen at `pen_px` and baseline at `baseline_px`.
   /// `bold` thickens the stroke by one pixel and `italic` shears it about the
   /// baseline, matching how Flash synthesises styles for fonts without faces.
-  void draw(Surface& target, char ch, float pen_px, float baseline_px, Rgba8 colour,
+  void draw(Surface& target, std::uint32_t code, float pen_px, float baseline_px, Rgba8 colour,
             bool bold = false, bool italic = false) const;
 };
 
@@ -281,13 +368,12 @@ void blitSheared(Surface& dst, const Surface& src, int dx, int dy, float shear, 
 
 }  // namespace
 
-void TextMetrics::draw(Surface& target, char ch, float pen_px, float baseline_px, Rgba8 colour,
-                       bool bold, bool italic) const {
+void TextMetrics::draw(Surface& target, std::uint32_t code, float pen_px, float baseline_px,
+                       Rgba8 colour, bool bold, bool italic) const {
 #if REFLASH_HAVE_FREETYPE
   if (freetype) {
-    FT_Face face = faceCache().faceFor(static_cast<int>(std::lround(height_px)));
-    if (face != nullptr && FT_Load_Char(face, static_cast<FT_ULong>(static_cast<unsigned char>(ch)),
-                                        FT_LOAD_RENDER) == 0) {
+    FT_Face face = faceCache().faceFor(static_cast<int>(std::lround(height_px)), wide);
+    if (face != nullptr && FT_Load_Char(face, static_cast<FT_ULong>(code), FT_LOAD_RENDER) == 0) {
       const FT_GlyphSlot slot = face->glyph;
       const int left = static_cast<int>(std::lround(pen_px)) + slot->bitmap_left;
       const int top = static_cast<int>(std::lround(baseline_px)) - slot->bitmap_top;
@@ -318,7 +404,7 @@ void TextMetrics::draw(Surface& target, char ch, float pen_px, float baseline_px
   }
 #endif
   if (outlines && font != nullptr) {
-    const auto glyph = font->glyphForCode(static_cast<unsigned char>(ch));
+    const auto glyph = font->glyphForCode(code);
     if (!glyph || *glyph >= font->glyphs.size() || height_twips == 0) {
       return;
     }
@@ -344,7 +430,7 @@ void TextMetrics::draw(Surface& target, char ch, float pen_px, float baseline_px
   }
 
   // Built-in 3x5 pixel font: 5 rows of cells sitting on the baseline.
-  const std::string_view glyph = tinyGlyph(ch);
+  const std::string_view glyph = tinyGlyphForCode(code);
   const int left = static_cast<int>(std::lround(pen_px));
   const int top = static_cast<int>(std::lround(baseline_px)) - cell_px * 5;
   const int baseline_y = static_cast<int>(std::lround(baseline_px));
@@ -375,8 +461,9 @@ void TextMetrics::draw(Surface& target, char ch, float pen_px, float baseline_px
 /// Builds the metrics for `edit`, choosing embedded outlines, FreeType or the
 /// built-in font in that order of preference.
 TextMetrics metricsFor(const swf::EditTextDefinition& edit, const FontLookup& fonts,
-                       const TextRenderOptions& options) {
+                       const TextRenderOptions& options, bool wide) {
   TextMetrics metrics;
+  metrics.wide = wide;
   const float px_per_twip = options.scale / swf::kTwipsPerPixel;
   metrics.height_twips = edit.font_height > 0 ? edit.font_height : 240;
   metrics.height_px = static_cast<float>(metrics.height_twips) * px_per_twip;
@@ -394,9 +481,11 @@ TextMetrics metricsFor(const swf::EditTextDefinition& edit, const FontLookup& fo
     return metrics;
   }
 #if REFLASH_HAVE_FREETYPE
-  if (!options.force_builtin_device_font && deviceFontMode() == DeviceFontMode::System &&
-      faceCache().faceFor(
-          static_cast<int>(std::lround(metrics.height_px))) != nullptr) {
+  const bool system_font =
+      !options.force_builtin_device_font &&
+      (deviceFontMode() == DeviceFontMode::System || wide);
+  if (system_font &&
+      faceCache().faceFor(static_cast<int>(std::lround(metrics.height_px)), wide) != nullptr) {
     metrics.freetype = true;
     metrics.ascent_px = metrics.height_px * 0.8f;
     metrics.line_height_px = metrics.height_px * 1.3f;
@@ -413,7 +502,7 @@ TextMetrics metricsFor(const swf::EditTextDefinition& edit, const FontLookup& fo
 
 /// One laid-out character: its glyph plus the formatting it was drawn with.
 struct StyledChar {
-  char ch{0};
+  std::uint32_t code{0};
   Rgba8 colour{0, 0, 0, 255};
   bool bold{false};
   bool italic{false};
@@ -433,7 +522,7 @@ std::vector<std::vector<StyledChar>> layoutLines(const std::vector<StyledChar>& 
   std::size_t last_space = std::string::npos;
 
   const auto advance_of = [&styles](const StyledChar& styled) {
-    return styles[styled.style].advanceFor(styled.ch);
+    return styles[styled.style].advanceFor(styled.code);
   };
 
   const auto push_line = [&] {
@@ -444,10 +533,10 @@ std::vector<std::vector<StyledChar>> layoutLines(const std::vector<StyledChar>& 
   };
 
   for (const auto& styled : chars) {
-    if (styled.ch == '\r') {
+    if (styled.code == '\r') {
       continue;
     }
-    if (styled.ch == '\n') {
+    if (styled.code == '\n') {
       if (multiline) {
         push_line();
       } else {
@@ -472,7 +561,7 @@ std::vector<std::vector<StyledChar>> layoutLines(const std::vector<StyledChar>& 
         push_line();
       }
     }
-    if (styled.ch == ' ') {
+    if (styled.code == ' ') {
       last_space = current.size();
     }
     current.push_back(styled);
@@ -485,7 +574,7 @@ std::vector<std::vector<StyledChar>> layoutLines(const std::vector<StyledChar>& 
 float lineWidth(const std::vector<StyledChar>& line, const std::vector<TextMetrics>& styles) {
   float width = 0.0f;
   for (const auto& styled : line) {
-    width += styles[styled.style].advanceFor(styled.ch);
+    width += styles[styled.style].advanceFor(styled.code);
   }
   return width;
 }
@@ -493,10 +582,9 @@ float lineWidth(const std::vector<StyledChar>& line, const std::vector<TextMetri
 /// Turns plain text into a single style-0 run.
 std::vector<StyledChar> plainChars(std::string_view body, Rgba8 colour) {
   std::vector<StyledChar> chars;
-  chars.reserve(body.size());
-  for (const char ch : body) {
+  for (const std::uint32_t code : decodeUtf8(body)) {
     StyledChar styled;
-    styled.ch = ch;
+    styled.code = code;
     styled.colour = colour;
     chars.push_back(styled);
   }
@@ -512,9 +600,9 @@ struct StyledBody {
 /// Maps HTML runs onto styled characters. A `<font size>` run gets its own
 /// metrics so its glyphs advance and sit on the shared baseline correctly.
 StyledBody layoutHtml(const std::vector<HtmlRun>& runs, const swf::EditTextDefinition& edit,
-                      const FontLookup& fonts, const TextRenderOptions& options) {
+                      const FontLookup& fonts, const TextRenderOptions& options, bool wide) {
   StyledBody body;
-  const TextMetrics base = metricsFor(edit, fonts, options);
+  const TextMetrics base = metricsFor(edit, fonts, options, wide);
   body.styles.push_back(base);
 
   for (const auto& run : runs) {
@@ -531,15 +619,15 @@ StyledBody layoutHtml(const std::vector<HtmlRun>& runs, const swf::EditTextDefin
     }
     if (run.line_break && !body.chars.empty()) {
       StyledChar newline;
-      newline.ch = '\n';
+      newline.code = '\n';
       newline.colour = run.color;
       newline.style = style_index;
       newline.align = run.align;
       body.chars.push_back(newline);
     }
-    for (const char ch : run.text) {
+    for (const std::uint32_t code : decodeUtf8(run.text)) {
       StyledChar styled;
-      styled.ch = ch;
+      styled.code = code;
       styled.colour = run.color;
       styled.bold = run.bold;
       styled.italic = run.italic;
@@ -942,42 +1030,75 @@ std::optional<TextRenderResult> renderText(const swf::TextDefinition& text,
   }
   const swf::Rect bounds = text.bounds;
   const float px_per_twip = options.scale / swf::kTwipsPerPixel;
-  const int width = std::max(
-      1, static_cast<int>(std::ceil(static_cast<float>(bounds.width()) * px_per_twip)));
-  const int height = std::max(
-      1, static_cast<int>(std::ceil(static_cast<float>(bounds.height()) * px_per_twip)));
 
-  TextRenderResult result;
-  result.bounds = bounds;
-  result.surface = Surface{width, height, kTransparent};
+  // Ink may overrun the authored box (tight bounds, fonts without a layout
+  // table), so lay the glyphs out first and grow the surface to fit them.
+  struct PlacedGlyph {
+    std::size_t raster{0};
+    int x{0};
+    int y{0};
+  };
+  std::vector<RasterResult> rasters;
+  std::vector<PlacedGlyph> placed;
+  int min_x = 0;
+  int min_y = 0;
+  int max_x =
+      std::max(1, static_cast<int>(std::ceil(static_cast<float>(bounds.width()) * px_per_twip)));
+  int max_y =
+      std::max(1, static_cast<int>(std::ceil(static_cast<float>(bounds.height()) * px_per_twip)));
 
   for (const auto& run : text.runs) {
     const swf::Font* font = fonts != nullptr ? fonts(run.font_id) : nullptr;
-    if (font == nullptr) {
+    if (font == nullptr || run.text_height == 0) {
       continue;
     }
-    const float glyph_scale =
-        (static_cast<float>(run.text_height) / static_cast<float>(font->emSquare())) * options.scale;
+    const float em = static_cast<float>(font->emSquare());
+    const float glyph_scale = (static_cast<float>(run.text_height) / em) * options.scale;
     const float units_to_px = glyph_scale / swf::kTwipsPerPixel;
     float pen_twips = static_cast<float>(run.x_offset);
-    const float baseline_px =
-        (static_cast<float>(run.y_offset) - static_cast<float>(bounds.ymin)) * px_per_twip;
+    // TEXTRECORD y_offset is the top of the line, not the baseline: glyph
+    // outlines hang below it by the font's ascent.
+    float ascent_units = em * 0.8f;
+    if (font->layout.present && font->layout.ascent > 0) {
+      ascent_units = static_cast<float>(font->layout.ascent);
+    }
+    const float ascent_twips = ascent_units * static_cast<float>(run.text_height) / em;
+    const float baseline_px = (static_cast<float>(run.y_offset) + ascent_twips -
+                               static_cast<float>(bounds.ymin)) * px_per_twip;
     for (const auto& entry : run.glyphs) {
-      if (entry.glyph_index < font->glyphs.size() && run.text_height > 0) {
-        const auto raster = rasterizeGlyph(font->glyphs[entry.glyph_index], glyph_scale, run.color);
+      if (entry.glyph_index < font->glyphs.size()) {
+        auto raster = rasterizeGlyph(font->glyphs[entry.glyph_index], glyph_scale, run.color);
         if (raster && !raster->surface.empty()) {
-          const float pen_px =
-              (pen_twips - static_cast<float>(bounds.xmin)) * px_per_twip;
-          blitSurface(result.surface, raster->surface,
-                      static_cast<int>(std::lround(pen_px + static_cast<float>(raster->bounds.xmin) *
-                                                               units_to_px)),
-                      static_cast<int>(std::lround(baseline_px +
-                                                   static_cast<float>(raster->bounds.ymin) *
-                                                       units_to_px)));
+          const float pen_px = (pen_twips - static_cast<float>(bounds.xmin)) * px_per_twip;
+          const int x = static_cast<int>(std::lround(
+              pen_px + static_cast<float>(raster->bounds.xmin) * units_to_px));
+          const int y = static_cast<int>(std::lround(
+              baseline_px + static_cast<float>(raster->bounds.ymin) * units_to_px));
+          min_x = std::min(min_x, x);
+          min_y = std::min(min_y, y);
+          max_x = std::max(max_x, x + raster->surface.width());
+          max_y = std::max(max_y, y + raster->surface.height());
+          placed.push_back(PlacedGlyph{rasters.size(), x, y});
+          rasters.push_back(std::move(*raster));
         }
       }
       pen_twips += static_cast<float>(entry.advance);
     }
+  }
+
+  TextRenderResult result;
+  result.bounds = swf::Rect{bounds.xmin + static_cast<std::int32_t>(std::lround(
+                                                 static_cast<float>(min_x) / px_per_twip)),
+                            bounds.xmin + static_cast<std::int32_t>(std::lround(
+                                                 static_cast<float>(max_x) / px_per_twip)),
+                            bounds.ymin + static_cast<std::int32_t>(std::lround(
+                                                 static_cast<float>(min_y) / px_per_twip)),
+                            bounds.ymin + static_cast<std::int32_t>(std::lround(
+                                                 static_cast<float>(max_y) / px_per_twip))};
+  result.surface = Surface{std::max(1, max_x - min_x), std::max(1, max_y - min_y), kTransparent};
+  for (const PlacedGlyph& glyph : placed) {
+    const RasterResult& raster = rasters[glyph.raster];
+    blitSurface(result.surface, raster.surface, glyph.x - min_x, glyph.y - min_y);
   }
   return result;
 }
@@ -1002,16 +1123,20 @@ std::optional<TextRenderResult> renderEditText(const swf::EditTextDefinition& ed
   const Rgba8 base_colour{edit.text_color.r, edit.text_color.g, edit.text_color.b,
                           edit.text_color.a};
 
+  // Device-font bodies with non-ASCII text need a CJK face: the built-in 3x5
+  // font only covers printable ASCII.
+  const bool wide = needsWideChars(body);
+
   // HTML fields carry markup; everything else is drawn verbatim.
   StyledBody styled;
   if (edit.html) {
-    styled = layoutHtml(parseHtmlText(body, base_colour), edit, fonts, options);
+    styled = layoutHtml(parseHtmlText(body, base_colour), edit, fonts, options, wide);
   } else {
-    styled.styles.push_back(metricsFor(edit, fonts, options));
+    styled.styles.push_back(metricsFor(edit, fonts, options, wide));
     styled.chars = plainChars(body, base_colour);
   }
   if (styled.styles.empty()) {
-    styled.styles.push_back(metricsFor(edit, fonts, options));
+    styled.styles.push_back(metricsFor(edit, fonts, options, wide));
   }
 
   const float left = (static_cast<float>(edit.left_margin) + static_cast<float>(edit.indent)) *
@@ -1055,9 +1180,9 @@ std::optional<TextRenderResult> renderEditText(const swf::EditTextDefinition& ed
     const float baseline = line_top + ascent;
     for (const auto& styled_char : line) {
       const TextMetrics& metrics = styled.styles[styled_char.style];
-      metrics.draw(result.surface, styled_char.ch, pen, baseline, styled_char.colour,
+      metrics.draw(result.surface, styled_char.code, pen, baseline, styled_char.colour,
                    styled_char.bold, styled_char.italic);
-      pen += metrics.advanceFor(styled_char.ch);
+      pen += metrics.advanceFor(styled_char.code);
     }
     line_top += line_height;
     if (line_top > static_cast<float>(height)) {
@@ -1072,11 +1197,12 @@ std::int32_t measureEditText(const swf::EditTextDefinition& edit, std::string_vi
   TextRenderOptions options;
   const Rgba8 base_colour{edit.text_color.r, edit.text_color.g, edit.text_color.b,
                           edit.text_color.a};
+  const bool wide = needsWideChars(body);
   StyledBody styled;
   if (edit.html) {
-    styled = layoutHtml(parseHtmlText(body, base_colour), edit, fonts, options);
+    styled = layoutHtml(parseHtmlText(body, base_colour), edit, fonts, options, wide);
   } else {
-    styled.styles.push_back(metricsFor(edit, fonts, options));
+    styled.styles.push_back(metricsFor(edit, fonts, options, wide));
     styled.chars = plainChars(body, base_colour);
   }
   float widest = 0.0f;

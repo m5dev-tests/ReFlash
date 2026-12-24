@@ -22,8 +22,9 @@ namespace reflash::host {
 /// Options for the interactive player.
 struct Options {
   std::filesystem::path movie;
-  /// Integer pixel zoom; 0 fits the movie to the window.
-  int scale = 1;
+  /// Device pixels per SWF pixel; the stage renders at this scale, so 1.5 gives
+  /// a 825x600 window for a 550x400 movie with no post-stretch.
+  double scale = 1.0;
   /// Force a window size instead of using the movie's stage size.
   std::optional<int> window_width;
   std::optional<int> window_height;

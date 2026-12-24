@@ -492,8 +492,15 @@ class Rasterizer {
     }
   }
 
+  /// A scanline/edge intersection with the direction the edge runs, so fills
+  /// can use the non-zero winding rule SWF shapes are authored with.
+  struct Crossing {
+    float x{0.0f};
+    int dir{1};
+  };
+
   void collectCrossings(const std::vector<Segment>& edges, float y,
-                        std::vector<float>& crossings) const {
+                        std::vector<Crossing>& crossings) const {
     crossings.clear();
     for (const auto& edge : edges) {
       const float y0 = edge.a.y;
@@ -507,9 +514,22 @@ class Rasterizer {
         continue;
       }
       const float t = (y - y0) / (y1 - y0);
-      crossings.push_back(edge.a.x + t * (edge.b.x - edge.a.x));
+      crossings.push_back(Crossing{edge.a.x + t * (edge.b.x - edge.a.x), y1 > y0 ? 1 : -1});
     }
-    std::sort(crossings.begin(), crossings.end());
+    std::sort(crossings.begin(), crossings.end(),
+              [](const Crossing& a, const Crossing& b) { return a.x < b.x; });
+  }
+
+  /// Even-odd crossings, for convex stroke pieces where both rules agree.
+  void collectCrossingsEvenOdd(const std::vector<Segment>& edges, float y,
+                               std::vector<float>& crossings) const {
+    std::vector<Crossing> directed;
+    collectCrossings(edges, y, directed);
+    crossings.clear();
+    crossings.reserve(directed.size());
+    for (const Crossing& crossing : directed) {
+      crossings.push_back(crossing.x);
+    }
   }
 
   void addSpan(std::vector<float>& coverage, float xa, float xb, float weight) const {
@@ -577,15 +597,25 @@ class Rasterizer {
 
     const unsigned samples = options_.antialias ? std::max(1u, options_.vertical_samples) : 1u;
     const float weight = 1.0f / static_cast<float>(samples);
-    std::vector<float> crossings;
+    std::vector<Crossing> crossings;
 
     for (int y = y_start; y <= y_end; ++y) {
       std::fill(coverage_.begin(), coverage_.end(), 0.0f);
       for (unsigned sample = 0; sample < samples; ++sample) {
         const float sy = static_cast<float>(y) + (static_cast<float>(sample) + 0.5f) / samples;
         collectCrossings(edges, sy, crossings);
-        for (std::size_t i = 0; i + 1 < crossings.size(); i += 2) {
-          addSpan(coverage_, crossings[i], crossings[i + 1], weight);
+        // Non-zero winding: overlaps inside a glyph stay filled instead of
+        // punching even-odd holes through the strokes.
+        int winding = 0;
+        float span_start = 0.0f;
+        for (const Crossing& crossing : crossings) {
+          const int previous = winding;
+          winding += crossing.dir;
+          if (previous == 0 && winding != 0) {
+            span_start = crossing.x;
+          } else if (previous != 0 && winding == 0) {
+            addSpan(coverage_, span_start, crossing.x, weight);
+          }
         }
       }
       blendRow(y, path.style);
@@ -671,7 +701,7 @@ class Rasterizer {
         std::vector<float> piece_coverage(coverage_.size(), 0.0f);
         for (unsigned sample = 0; sample < samples; ++sample) {
           const float sy = static_cast<float>(y) + (static_cast<float>(sample) + 0.5f) / samples;
-          collectCrossings(piece, sy, crossings);
+          collectCrossingsEvenOdd(piece, sy, crossings);
           for (std::size_t i = 0; i + 1 < crossings.size(); i += 2) {
             addSpan(piece_coverage, crossings[i], crossings[i + 1], weight);
           }

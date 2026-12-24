@@ -133,15 +133,18 @@ bool SdlHost::open(std::string* error) {
   if (!options_.video_driver.empty()) {
     SDL_SetHint(SDL_HINT_VIDEODRIVER, options_.video_driver.c_str());
   }
+  // Resizing the window keeps aspect ratio, so smooth scaling beats blocky.
+  SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
   if (SDL_Init(SDL_INIT_VIDEO) != 0) {
     return fail(std::string{"SDL_Init failed: "} + SDL_GetError());
   }
 
-  scale_ = options_.scale > 0 ? static_cast<double>(options_.scale) : 1.0;
+  scale_ = options_.scale > 0.0 ? options_.scale : 1.0;
+  stage_->setPixelScale(static_cast<float>(scale_));
   window_width_ = options_.window_width.value_or(
-      static_cast<int>(static_cast<double>(stage_->width()) * scale_));
+      static_cast<int>(std::lround(static_cast<double>(stage_->width()))));
   window_height_ = options_.window_height.value_or(
-      static_cast<int>(static_cast<double>(stage_->height()) * scale_));
+      static_cast<int>(std::lround(static_cast<double>(stage_->height()))));
   window_ = SDL_CreateWindow("ReFlash", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                              window_width_, window_height_,
                              SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
@@ -257,8 +260,9 @@ bool SdlHost::windowPointToStage(int window_x, int window_y, double* stage_x,
   float logical_x = 0.0f;
   float logical_y = 0.0f;
   SDL_RenderWindowToLogical(renderer_, window_x, window_y, &logical_x, &logical_y);
-  *stage_x = static_cast<double>(logical_x);
-  *stage_y = static_cast<double>(logical_y);
+  // Logical pixels are device pixels here; the stage draws at scale_.
+  *stage_x = static_cast<double>(logical_x) / scale_;
+  *stage_y = static_cast<double>(logical_y) / scale_;
   return true;
 }
 
