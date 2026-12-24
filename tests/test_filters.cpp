@@ -160,14 +160,13 @@ void testPlaceObject3WithFilters() {
   spec.visible = true;
 
   const auto tags = reflash::test::tagPlaceObject3(spec);
-  const auto place = swf::parsePlaceObject(swf::TagCode::PlaceObject3, tags,
-                                           nullptr);
+  const auto place = swf::parsePlaceObject(swf::TagCode::PlaceObject3, tags, 6, nullptr);
   // parsePlaceObject expects only the payload, so strip the 2-byte header.
   (void)place;
 
   std::vector<std::uint8_t> payload(tags.begin() + 2, tags.end());
   swf::Diagnostic diagnostic;
-  const auto parsed = swf::parsePlaceObject(swf::TagCode::PlaceObject3, payload, &diagnostic);
+  const auto parsed = swf::parsePlaceObject(swf::TagCode::PlaceObject3, payload, 6, &diagnostic);
   CHECK(parsed.has_value());
   if (!parsed) {
     std::fprintf(stderr, "  diagnostic: %s\n", diagnostic.message.c_str());
@@ -455,7 +454,7 @@ void testBrokenControlTagKeepsSprite() {
   const auto sprite_tags = reflash::test::tagDefineSprite(9, 1, control);
   std::vector<std::uint8_t> payload(sprite_tags.begin() + 2, sprite_tags.end());
   swf::Diagnostic diagnostic;
-  const auto sprite = swf::parseDefineSprite(payload, &diagnostic);
+  const auto sprite = swf::parseDefineSprite(payload, 6, &diagnostic);
   CHECK(sprite.has_value());
   if (!sprite) {
     std::fprintf(stderr, "  diagnostic: %s\n", diagnostic.message.c_str());

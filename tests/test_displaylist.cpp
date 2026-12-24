@@ -120,7 +120,7 @@ void testTagParsing() {
     const auto tag = walker.next();
     CHECK(tag && tag->code == swf::TagCode::PlaceObject);
     swf::Diagnostic diagnostic;
-    const auto place = swf::parsePlaceObject(tag->code, walker.payload(*tag), &diagnostic);
+    const auto place = swf::parsePlaceObject(tag->code, walker.payload(*tag), 6, &diagnostic);
     CHECK(place.has_value());
     if (place) {
       CHECK(place->character_id == 7);
@@ -147,7 +147,7 @@ void testTagParsing() {
     swf::TagWalker walker{tags};
     const auto tag = walker.next();
     swf::Diagnostic diagnostic;
-    const auto place = swf::parsePlaceObject(tag->code, walker.payload(*tag), &diagnostic);
+    const auto place = swf::parsePlaceObject(tag->code, walker.payload(*tag), 6, &diagnostic);
     CHECK(place.has_value());
     if (place) {
       CHECK(place->has_move);
@@ -176,7 +176,7 @@ void testTagParsing() {
     const auto tag = walker.next();
     CHECK(tag && tag->code == swf::TagCode::PlaceObject3);
     swf::Diagnostic diagnostic;
-    const auto place = swf::parsePlaceObject(tag->code, walker.payload(*tag), &diagnostic);
+    const auto place = swf::parsePlaceObject(tag->code, walker.payload(*tag), 6, &diagnostic);
     CHECK(place.has_value());
     if (place) {
       CHECK(place->has_blend_mode && place->blend_mode == 3);
@@ -246,7 +246,7 @@ void testTagParsing() {
     const auto tags = reflash::test::tagDefineSprite(20, 2, nested);
     swf::TagWalker walker{tags};
     const auto tag = walker.next();
-    const auto sprite = swf::parseDefineSprite(walker.payload(*tag));
+    const auto sprite = swf::parseDefineSprite(walker.payload(*tag), 6);
     CHECK(sprite.has_value());
     if (sprite) {
       CHECK(sprite->sprite_id == 20);

@@ -365,6 +365,7 @@ struct Frame {
   std::vector<Atom> scope;
   std::array<Atom, 256> registers{};
   std::uint8_t register_count{0};
+  std::vector<Atom> constant_pool;
 };
 
 class Machine {
@@ -429,7 +430,6 @@ class Machine {
   std::vector<Atom> root_scope_;
   std::vector<Atom> stack_;
   std::vector<Frame> frames_;
-  std::vector<Atom> constant_pool_;
   int depth_guard_{0};
 };
 
@@ -499,7 +499,8 @@ bool Machine::readPushValue(Code& code) {
       if (!code.u8(index)) {
         return false;
       }
-      push(index < constant_pool_.size() ? constant_pool_[index] : Atom::undefined());
+      push(index < frame().constant_pool.size() ? frame().constant_pool[index]
+                                                : Atom::undefined());
       return true;
     }
     case 9: {
@@ -507,7 +508,8 @@ bool Machine::readPushValue(Code& code) {
       if (!code.u16(index)) {
         return false;
       }
-      push(index < constant_pool_.size() ? constant_pool_[index] : Atom::undefined());
+      push(index < frame().constant_pool.size() ? frame().constant_pool[index]
+                                                : Atom::undefined());
       return true;
     }
     default:
@@ -541,26 +543,41 @@ void bindParameters(Runtime& runtime, const FunctionObject::Spec& spec,
     frame.register_count =
         std::max(frame.register_count, static_cast<std::uint8_t>(slot + 1));
   };
+  // SuppressThis only hides the `this` variable; a PreloadThis register still
+  // receives the real value.
+  const Atom this_value = frame.this_value;
   if ((spec.flags & kSuppressThis) != 0) {
     frame.this_value = Atom::undefined();
   }
+  // Preloaded values take consecutive registers from 1, in flag order, so the
+  // body's register operands line up with whatever the compiler asked for.
+  std::uint8_t slot = 1;
+  const auto preload_next = [&](Atom value) {
+    preload(slot, value);
+    ++slot;
+  };
   if ((spec.flags & kPreloadThis) != 0) {
-    preload(1, frame.this_value);
+    preload_next(this_value);
   }
   if ((spec.flags & kPreloadParent) != 0) {
-    preload(2, runtime.getVariable("_parent", scope, frame.this_value));
+    preload_next(runtime.getVariable("_parent", scope, this_value));
   }
   if ((spec.flags & kPreloadRoot) != 0) {
-    preload(3, runtime.getVariable("_root", scope, frame.this_value));
+    preload_next(runtime.getVariable("_root", scope, frame.this_value));
   }
   if ((spec.flags & kPreloadSuper) != 0) {
-    preload(4, Atom::undefined());
+    preload_next(Atom::undefined());
   }
   if ((spec.flags & kPreloadArguments) != 0) {
-    preload(5, makeArray(std::vector<Atom>{args.begin(), args.end()}));
+    preload_next(makeArray(std::vector<Atom>{args.begin(), args.end()}));
   }
   if ((spec.flags & kPreloadGlobal) != 0) {
-    preload(6, runtime.getVariable("_global", scope, frame.this_value));
+    preload_next(runtime.getVariable("_global", scope, frame.this_value));
+  }
+  // With `this` suppressed the compiler keeps `_parent` in the next register
+  // even without the PreloadParent flag.
+  if ((spec.flags & kSuppressThis) != 0 && (spec.flags & kPreloadParent) == 0) {
+    preload_next(runtime.getVariable("_parent", scope, this_value));
   }
 
   Atom locals = makeObject();
@@ -601,6 +618,7 @@ void Machine::callValue(Atom function, Atom this_value, std::span<const Atom> ar
     next.this_value = fn->boundThis().isUndefined() ? this_value : fn->boundThis();
     next.register_count = fn->registerCount();
     next.scope = fn->scope();
+    next.constant_pool = fn->spec().constant_pool;
     // Parameters live in a fresh locals object that shadows the captured scope.
     bindParameters(runtime_, fn->spec(), args, next);
     frames_.push_back(std::move(next));
@@ -643,6 +661,9 @@ Result Machine::execute(std::span<const std::uint8_t> code, std::span<const Atom
   root.this_value = root_this_;
   root.register_count = register_count;
   root.scope = root_scope_;
+  if (spec != nullptr) {
+    root.constant_pool = spec->constant_pool;
+  }
   if (spec != nullptr) {
     bindParameters(runtime_, *spec, args, root);
   } else {
@@ -1446,14 +1467,15 @@ Result Machine::runLoop(std::size_t stop_depth) {
         if (!pool.u16(count)) {
           return fail("ConstantPool: truncated count");
         }
-        constant_pool_.clear();
-        constant_pool_.reserve(count);
+        auto& entries = frame().constant_pool;
+        entries.clear();
+        entries.reserve(count);
         for (std::uint16_t i = 0; i < count; ++i) {
           std::string text;
           if (!pool.cstring(text)) {
             return fail("ConstantPool: truncated string");
           }
-          constant_pool_.push_back(makeString(text));
+          entries.push_back(makeString(text));
         }
         continue;
       }
@@ -1511,6 +1533,7 @@ Result Machine::runLoop(std::size_t stop_depth) {
         }
         current.ip += body_size;
         spec.code.assign(body.begin(), body.end());
+        spec.constant_pool = frame().constant_pool;
         const std::string function_name = spec.name;
         Atom function = FunctionObject::makeBytecode(std::move(spec), current.scope,
                                                      current.this_value);

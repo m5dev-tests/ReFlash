@@ -1,6 +1,7 @@
 #include "avm/avm1/clip.h"
 
 #include <algorithm>
+#include <functional>
 #include <fstream>
 #include <cmath>
 #include <cstdlib>
@@ -460,8 +461,16 @@ void Runtime::dispatchPlacement(DisplayObject& object, const swf::PlaceObjectTag
       }
     }
   }
-  fireClipEvent(object, swf::ClipEventLoad);
+  // Flash fires initialize and construct when the instance is created, and load
+  // once its first frame is ready; a clip's own frame 1 actions run after these.
   fireClipEvent(object, swf::ClipEventInitialize);
+  fireClipEvent(object, swf::ClipEventConstruct);
+  fireClipEvent(object, swf::ClipEventLoad);
+  // The clip entered frame 1 while it was being created, before the script hook
+  // existed; its frame 1 actions run now.
+  if (auto* clip = dynamic_cast<MovieClipObject*>(&object)) {
+    clip->dispatchFrameActions();
+  }
 }
 
 void Runtime::seedTextFields() {
@@ -501,7 +510,7 @@ void Runtime::runInitActions(DisplayObject& object, const swf::SpriteDefinition&
   }
 }
 
-void Runtime::fireClipEvent(DisplayObject& object, std::uint16_t event) {
+void Runtime::fireClipEvent(DisplayObject& object, std::uint32_t event) {
   const auto found = clip_actions_.find(&object);
   if (found == clip_actions_.end()) {
     return;
@@ -514,7 +523,18 @@ void Runtime::fireClipEvent(DisplayObject& object, std::uint16_t event) {
   }
 }
 
-void Runtime::onClipEvent(DisplayObject& object, std::uint16_t event) {
+void Runtime::fireClipHandler(DisplayObject& object, std::string_view handler) {
+  const Atom target = clipValue(object);
+  if (target.isUndefined()) {
+    return;
+  }
+  const Atom callback = getMember(target, handler);
+  if (isFunction(callback)) {
+    (void)callFunction(callback, target, {});
+  }
+}
+
+void Runtime::onClipEvent(DisplayObject& object, std::uint32_t event) {
   fireClipEvent(object, event);
 }
 
@@ -930,6 +950,26 @@ ButtonObject* findButton(const DisplayObject& object, const Mat2D& parent_world,
   return nullptr;
 }
 
+/// Topmost clip under `point` for which `wants` is true. Clips that only wrap
+/// other interactive clips are skipped so the innermost one wins.
+DisplayObject* findClip(const DisplayObject& object, const Mat2D& parent_world, Vec2 point,
+                        const std::function<bool(const DisplayObject&)>& wants) {
+  if (!object.visible() || !object.isContainer()) {
+    return nullptr;
+  }
+  const Mat2D world = parent_world * object.transform();
+  const auto& children = static_cast<const DisplayObjectContainer&>(object).children();
+  for (auto it = children.rbegin(); it != children.rend(); ++it) {
+    if (DisplayObject* found = findClip(**it, world, point, wants)) {
+      return found;
+    }
+  }
+  if (wants(object) && hitTestContent(object, parent_world, point)) {
+    return const_cast<DisplayObject*>(&object);
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 Vec2 Runtime::pointInObjectSpace(const DisplayObject& object, double x, double y) const {
@@ -1018,6 +1058,35 @@ void Runtime::backspaceText() {
   focused_edit_->setText(std::move(updated));
 }
 
+bool Runtime::clipIsInteractive(const DisplayObject& object) {
+  if (clip_actions_.find(&object) != clip_actions_.end()) {
+    return true;
+  }
+  if (!object.isMovieClip()) {
+    return false;
+  }
+  static constexpr std::string_view kHandlers[] = {"onPress", "onRelease", "onReleaseOutside",
+                                                   "onRollOver", "onRollOut", "onDragOut",
+                                                   "onDragOver"};
+  auto* self = const_cast<DisplayObject*>(&object);
+  const Atom target = clipValue(*self);
+  if (target.isUndefined()) {
+    return false;
+  }
+  for (const auto handler : kHandlers) {
+    if (isFunction(getMember(target, handler))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+DisplayObject* Runtime::interactiveClipAt(double x, double y) {
+  const Vec2 point{static_cast<float>(x), static_cast<float>(y)};
+  return findClip(*root_, Mat2D{}, point,
+                  [this](const DisplayObject& object) { return clipIsInteractive(object); });
+}
+
 ButtonObject* Runtime::buttonAt(double x, double y) const {
   const Vec2 point{static_cast<float>(x), static_cast<float>(y)};
   const auto& children = root_->children();
@@ -1054,6 +1123,23 @@ void Runtime::mouseMove(double x, double y) {
       }
     }
   }
+  // Roll-over/roll-out only reach the clip under the pointer, as in Flash.
+  DisplayObject* hovered_clip = interactiveClipAt(x, y);
+  if (hovered_clip != hovered_clip_) {
+    if (hovered_clip_ != nullptr) {
+      fireClipEvent(*hovered_clip_, swf::ClipEventRollOut);
+      fireClipHandler(*hovered_clip_, "onRollOut");
+    }
+    hovered_clip_ = hovered_clip;
+    if (hovered_clip_ != nullptr) {
+      fireClipEvent(*hovered_clip_, swf::ClipEventRollOver);
+      fireClipHandler(*hovered_clip_, "onRollOver");
+    }
+  }
+  if (pressed_clip_ != nullptr && hovered_clip != pressed_clip_) {
+    fireClipEvent(*pressed_clip_, swf::ClipEventDragOut);
+    fireClipHandler(*pressed_clip_, "onDragOut");
+  }
   for (const auto& entry : clip_actions_) {
     fireClipEvent(const_cast<DisplayObject&>(*entry.first), swf::ClipEventMouseMove);
   }
@@ -1066,6 +1152,11 @@ void Runtime::mouseDown() {
     button->setState(ButtonObject::State::Down);
     playButtonSound(*button, swf::ButtonSoundTrigger::OverToDown);
     runButtonConditions(*button, kCondOverUpToOverDown);
+  }
+  pressed_clip_ = interactiveClipAt(mouse_x_, mouse_y_);
+  if (pressed_clip_ != nullptr) {
+    fireClipEvent(*pressed_clip_, swf::ClipEventPress);
+    fireClipHandler(*pressed_clip_, "onPress");
   }
   for (const auto& entry : clip_actions_) {
     fireClipEvent(const_cast<DisplayObject&>(*entry.first), swf::ClipEventMouseDown);
@@ -1083,6 +1174,12 @@ void Runtime::mouseUp() {
       playButtonSound(*button, swf::ButtonSoundTrigger::DownToOver);
     }
     runButtonConditions(*button, inside ? kCondOverDownToOverUp : kCondOverDownToOutDown);
+  }
+  if (DisplayObject* pressed = pressed_clip_) {
+    pressed_clip_ = nullptr;
+    const bool inside = interactiveClipAt(mouse_x_, mouse_y_) == pressed;
+    fireClipEvent(*pressed, inside ? swf::ClipEventRelease : swf::ClipEventReleaseOutside);
+    fireClipHandler(*pressed, inside ? "onRelease" : "onReleaseOutside");
   }
   for (const auto& entry : clip_actions_) {
     fireClipEvent(const_cast<DisplayObject&>(*entry.first), swf::ClipEventMouseUp);

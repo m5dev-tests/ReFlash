@@ -1,3 +1,4 @@
+#include "swf/action_block.h"
 #include "swf/action_tags.h"
 
 #include <string>
@@ -13,9 +14,6 @@ void fail(Diagnostic* diagnostic, std::string message, std::size_t offset) {
     diagnostic->offset = offset;
   }
 }
-
-constexpr std::uint16_t kKeyEventMask =
-    ClipEventKeyUp | ClipEventKeyDown | ClipEventMouseUp | ClipEventMouseDown | ClipEventMouseMove;
 
 /// Reads one BUTTONRECORD, or nullopt at the terminating zero flag byte.
 std::optional<std::optional<ButtonRecord>> readButtonRecord(ByteReader& reader,
@@ -161,31 +159,38 @@ std::optional<std::optional<ButtonRecord>> readButtonRecord(ByteReader& reader,
 }  // namespace
 
 std::optional<std::vector<ClipActionRecord>> parseClipActions(
-    std::span<const std::uint8_t> payload, std::size_t& consumed, Diagnostic* diagnostic) {
+    std::span<const std::uint8_t> payload, std::uint8_t swf_version, std::size_t& consumed,
+    Diagnostic* diagnostic) {
   ByteReader reader{payload};
   std::vector<ClipActionRecord> records;
   consumed = 0;
-  // Reserved(2 bits) + AllEventFlags(14 bits) for SWF 6+.
-  const auto flags = reader.u16();
-  if (!flags) {
-    fail(diagnostic, "CLIPACTIONS: missing event flags", 0);
-    return std::nullopt;
-  }
-  const std::uint16_t all_events = *flags;
-  if (all_events == 0) {
-    consumed = reader.position();
-    return records;
-  }
-  const bool any_key = (all_events & kKeyEventMask) != 0;
-  if (any_key) {
-    const auto key = reader.u16();
-    if (!key) {
-      fail(diagnostic, "CLIPACTIONS: truncated key code", reader.position());
+  // SWF 5 stores the flags as UI16; SWF 6 widened AllEventFlags and the record
+  // flags to UI32 and put a reserved UI16 in front of them.
+  const bool wide_flags = swf_version == 0 || swf_version >= 6;
+  if (wide_flags) {
+    if (!reader.u16()) {
+      fail(diagnostic, "CLIPACTIONS: missing reserved field", 0);
       return std::nullopt;
     }
   }
+  const auto read_flags = [&]() -> std::optional<std::uint32_t> {
+    if (!wide_flags) {
+      const auto narrow = reader.u16();
+      if (!narrow) {
+        return std::nullopt;
+      }
+      return static_cast<std::uint32_t>(*narrow);
+    }
+    return reader.u32();
+  };
+
+  const auto all_events = read_flags();
+  if (!all_events) {
+    fail(diagnostic, "CLIPACTIONS: missing event flags", reader.position());
+    return std::nullopt;
+  }
   for (;;) {
-    const auto event_flags = reader.u16();
+    const auto event_flags = read_flags();
     if (!event_flags) {
       fail(diagnostic, "CLIPACTIONS: truncated record flags", reader.position());
       return std::nullopt;
@@ -195,7 +200,7 @@ std::optional<std::vector<ClipActionRecord>> parseClipActions(
     }
     ClipActionRecord record;
     record.events = *event_flags;
-    if ((*event_flags & kKeyEventMask) != 0) {
+    if ((*event_flags & ClipEventKeyPress) != 0) {
       const auto key = reader.u16();
       if (!key) {
         fail(diagnostic, "CLIPACTIONS: truncated record key", reader.position());
@@ -213,7 +218,7 @@ std::optional<std::vector<ClipActionRecord>> parseClipActions(
       fail(diagnostic, "CLIPACTIONS: action block overruns the tag", reader.position());
       return std::nullopt;
     }
-    record.actions.assign(actions->begin(), actions->end());
+    record.actions = decodeActionBlock(*actions);
     records.push_back(std::move(record));
   }
   consumed = reader.position();
@@ -285,7 +290,7 @@ std::optional<ButtonDefinition> parseDefineButton2(std::span<const std::uint8_t>
         fail(diagnostic, "DefineButton2: action block overruns the tag", reader.position());
         return std::nullopt;
       }
-      condition.actions.assign(actions->begin(), actions->end());
+      condition.actions = decodeActionBlock(*actions);
       button.conditions.push_back(std::move(condition));
     }
   }
@@ -322,8 +327,7 @@ std::optional<ButtonDefinition> parseDefineButton(std::span<const std::uint8_t> 
       break;
     }
     if (tag->code == TagCode::DoAction) {
-      const auto payload_bytes = walker.payload(*tag);
-      button.legacy_actions.assign(payload_bytes.begin(), payload_bytes.end());
+      button.legacy_actions = decodeActionBlock(walker.payload(*tag));
     }
   }
   if (walker.failed()) {

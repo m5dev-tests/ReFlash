@@ -484,10 +484,20 @@ void MovieClipObject::enterFrame(std::uint16_t frame) {
   if (index < frames_->size()) {
     applyOps((*frames_)[index]);
     // Frame scripts run after the frame's display list changes are applied.
-    if (frame_script_ != nullptr) {
-      frame_script_->onFrameActions(*this, (*frames_)[index]);
-    }
+    dispatchFrameActions();
   }
+}
+
+void MovieClipObject::dispatchFrameActions() {
+  if (frames_ == nullptr || frame_script_ == nullptr || current_frame_ == 0) {
+    return;
+  }
+  const auto index = static_cast<std::size_t>(current_frame_ - 1);
+  if (index >= frames_->size() || actions_frame_ == current_frame_) {
+    return;
+  }
+  actions_frame_ = current_frame_;
+  frame_script_->onFrameActions(*this, (*frames_)[index]);
 }
 
 void MovieClipObject::addFrameListener(DisplayObject* object) {
@@ -541,7 +551,11 @@ void MovieClipObject::advanceFrame() {
   if (playing_ && frames_ != nullptr && !frames_->empty()) {
     const auto next = current_frame_ >= total_frames_ ? std::uint16_t{1}
                                                      : static_cast<std::uint16_t>(current_frame_ + 1);
-    enterFrame(next);
+    // A one-frame timeline stays on frame 1; re-entering it would re-run its
+    // actions every tick.
+    if (next != current_frame_) {
+      enterFrame(next);
+    }
   }
   advanceChildren();
 }
@@ -620,6 +634,7 @@ void MovieClipObject::replayTo(std::uint16_t target, bool play_after) {
 void MovieClipObject::resetTimeline() {
   removeAllChildren();
   current_frame_ = 0;
+  actions_frame_ = 0;
 }
 
 void MovieClipObject::applyOps(const swf::TimelineFrame& ops) {
@@ -669,6 +684,38 @@ bool rectContains(const swf::Rect& rect, Vec2 point_px) {
 }
 
 }  // namespace
+
+bool hitTestContent(const DisplayObject& object, const Mat2D& parent_world, Vec2 point) {
+  if (!object.visible()) {
+    return false;
+  }
+  const Mat2D world = parent_world * object.transform();
+  if (object.isShape()) {
+    const auto* dictionary = object.dictionary();
+    if (dictionary == nullptr) {
+      return false;
+    }
+    const auto* shape = dictionary->findShape(object.characterId());
+    if (shape == nullptr) {
+      return false;
+    }
+    const auto inverse = world.inverse();
+    return inverse && rectContains(shape->bounds, inverse->apply(point));
+  }
+  if (object.isButton()) {
+    const auto inverse = world.inverse();
+    return inverse && static_cast<const ButtonObject&>(object).hitTest(inverse->apply(point));
+  }
+  if (object.isContainer()) {
+    const auto& children = static_cast<const DisplayObjectContainer&>(object).children();
+    for (auto it = children.rbegin(); it != children.rend(); ++it) {
+      if (hitTestContent(**it, world, point)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 ButtonObject::ButtonObject(CharacterId character_id, const swf::ButtonDefinition* definition,
                            const CharacterDictionary& dictionary)
@@ -992,7 +1039,7 @@ std::optional<std::uint16_t> MovieDefinition::frameForLabel(std::string_view lab
 std::optional<MovieDefinition> buildMovieDefinition(std::span<const std::uint8_t> tag_stream,
                                                     const swf::Rect& frame_size,
                                                     std::uint16_t declared_frames,
-                                                    float frame_rate,
+                                                    float frame_rate, std::uint8_t swf_version,
                                                     swf::Diagnostic* diagnostic) {
   MovieDefinition movie;
   movie.frame_size = frame_size;
@@ -1171,7 +1218,7 @@ std::optional<MovieDefinition> buildMovieDefinition(std::span<const std::uint8_t
       }
       case swf::TagCode::DefineSprite: {
         swf::Diagnostic sprite_diagnostic;
-        auto sprite = swf::parseDefineSprite(payload, &sprite_diagnostic);
+        auto sprite = swf::parseDefineSprite(payload, swf_version, &sprite_diagnostic);
         if (!sprite) {
           movie.skipped_characters.push_back(std::move(sprite_diagnostic));
           break;
@@ -1182,7 +1229,7 @@ std::optional<MovieDefinition> buildMovieDefinition(std::span<const std::uint8_t
       case swf::TagCode::PlaceObject:
       case swf::TagCode::PlaceObject2:
       case swf::TagCode::PlaceObject3: {
-        auto place = swf::parsePlaceObject(tag->code, payload, diagnostic);
+        auto place = swf::parsePlaceObject(tag->code, payload, swf_version, diagnostic);
         if (!place) {
           return std::nullopt;
         }
@@ -1300,7 +1347,7 @@ std::optional<MovieDefinition> buildMovieDefinition(const swf::Reader& reader,
                                                     swf::Diagnostic* diagnostic) {
   const auto& header = reader.header();
   return buildMovieDefinition(reader.tagStream(), header.frame_size, header.frame_count,
-                              header.frame_rate, diagnostic);
+                              header.frame_rate, header.version, diagnostic);
 }
 
 // --- Stage -----------------------------------------------------------------

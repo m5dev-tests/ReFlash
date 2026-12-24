@@ -9,6 +9,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -125,7 +126,7 @@ class Runtime : public FrameScriptSink {
   Atom clipMethod(DisplayObject& clip, std::string_view name);
 
   /// Fires the clip event handlers registered for `event` on `object`.
-  void onClipEvent(DisplayObject& object, std::uint16_t event);
+  void onClipEvent(DisplayObject& object, std::uint32_t event);
 
   /// Array of the enumerable property names of `value` (for `for..in`).
   Atom makeEnumerator(Atom value);
@@ -334,7 +335,12 @@ class Runtime : public FrameScriptSink {
  private:
   void buildGlobals();
   void bindClipActions(DisplayObject& object, const swf::PlaceObjectTag& place);
-  void fireClipEvent(DisplayObject& object, std::uint16_t event);
+  void fireClipEvent(DisplayObject& object, std::uint32_t event);
+  /// Runs a `clip.onPress`-style handler property when the clip defines one.
+  void fireClipHandler(DisplayObject& object, std::string_view handler);
+  /// Topmost clip under the pointer that has clip actions or mouse handlers.
+  DisplayObject* interactiveClipAt(double x, double y);
+  bool clipIsInteractive(const DisplayObject& object);
   /// Runs the button handlers whose BUTTONCONDACTION bits match `mask`.
   void runButtonConditions(DisplayObject& button, std::uint16_t mask);
   void runInitActions(DisplayObject& object, const swf::SpriteDefinition& sprite);
@@ -370,6 +376,8 @@ class Runtime : public FrameScriptSink {
   double mouse_x_{0.0};
   double mouse_y_{0.0};
   ButtonObject* pressed_button_{nullptr};
+  DisplayObject* pressed_clip_{nullptr};
+  DisplayObject* hovered_clip_{nullptr};
   EditTextObject* focused_edit_{nullptr};
   ButtonObject* hovered_button_{nullptr};
   std::set<int> keys_down_;

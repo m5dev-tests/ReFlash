@@ -12,10 +12,11 @@
 
 namespace swf {
 
-/// Parses the CLIPACTIONS field of PlaceObject2/PlaceObject3. `consumed`
-/// receives the number of bytes read (0 when there are no records).
+/// Parses the CLIPACTIONS field of PlaceObject2/PlaceObject3. `swf_version`
+/// selects the SWF 5 (UI16 flags) or SWF 6+ (UI32 flags) layout; 0 means
+/// "assume 6 or later". `consumed` receives the number of bytes read.
 std::optional<std::vector<ClipActionRecord>> parseClipActions(
-    std::span<const std::uint8_t> payload, std::size_t& consumed,
+    std::span<const std::uint8_t> payload, std::uint8_t swf_version, std::size_t& consumed,
     Diagnostic* diagnostic = nullptr);
 
 /// Parses DefineButton (7). Nullopt for other tags.

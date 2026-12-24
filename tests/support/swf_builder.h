@@ -840,6 +840,27 @@ inline std::vector<std::uint8_t> actionBranch(std::uint8_t opcode, std::int16_t 
           static_cast<std::uint8_t>((raw >> 8) & 0xFFu)};
 }
 
+/// ActionConstantPool (0x88): pooled strings referenced by index.
+inline std::vector<std::uint8_t> actionConstantPool(const std::vector<std::string>& entries) {
+  std::vector<std::uint8_t> payload{static_cast<std::uint8_t>(entries.size() & 0xFFu),
+                                    static_cast<std::uint8_t>((entries.size() >> 8) & 0xFFu)};
+  for (const auto& entry : entries) {
+    payload.insert(payload.end(), entry.begin(), entry.end());
+    payload.push_back(0);
+  }
+  return actionWithPayload(0x88, payload);
+}
+
+/// ActionPush carrying only constant-pool references (operand type 8).
+inline std::vector<std::uint8_t> actionPushConstants(const std::vector<std::uint8_t>& indices) {
+  std::vector<std::uint8_t> payload;
+  for (const auto index : indices) {
+    payload.push_back(8);
+    payload.push_back(index);
+  }
+  return actionWithPayload(0x96, payload);
+}
+
 /// ActionDefineFunction (0x9B). The function body sits after the action, not
 /// inside its length field, exactly as Flash emits it.
 inline std::vector<std::uint8_t> actionDefineFunction(const std::string& name,
@@ -946,33 +967,42 @@ inline std::vector<std::uint8_t> tagDefineButton2(const ButtonSpec& spec) {
 }
 
 /// A CLIPACTIONRECORD block (ClipActionEndFlag included) for PlaceObject2.
+/// SWF 6+ widened the flags to UI32 behind a reserved UI16; SWF 5 stores them
+/// as UI16 with no reserved word.
 inline std::vector<std::uint8_t> clipActionBlock(
-    const std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>>& records) {
+    const std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>>& records,
+    std::uint8_t version = 10) {
+  const bool wide = version >= 6;
+  const std::size_t flag_bytes = wide ? 4 : 2;
   std::vector<std::uint8_t> out;
-  std::uint16_t all_events = 0;
+  std::uint32_t all_events = 0;
   for (const auto& [events, actions] : records) {
-    all_events = static_cast<std::uint16_t>(all_events | events);
+    all_events |= events;
   }
-  out.push_back(static_cast<std::uint8_t>(all_events & 0xFFu));
-  out.push_back(static_cast<std::uint8_t>(all_events >> 8));
-  if ((all_events & 0x001Fu) != 0) {  // key event flags carry a key code
+  const auto push_flags = [&](std::uint32_t flags) {
+    for (std::size_t i = 0; i < flag_bytes; ++i) {
+      out.push_back(static_cast<std::uint8_t>((flags >> (8 * i)) & 0xFFu));
+    }
+  };
+  if (wide) {
+    out.push_back(0);
+    out.push_back(0);
+  }
+  push_flags(all_events);
+  if ((all_events & swf::ClipEventKeyPress) != 0) {  // keyPress carries a key code
     out.push_back(0);
     out.push_back(0);
   }
   for (const auto& [events, actions] : records) {
+    push_flags(events);
     const auto size = static_cast<std::uint32_t>(actions.size());
-    out.push_back(static_cast<std::uint8_t>(events & 0xFFu));
-    out.push_back(static_cast<std::uint8_t>(events >> 8));
     out.push_back(static_cast<std::uint8_t>(size & 0xFFu));
     out.push_back(static_cast<std::uint8_t>((size >> 8) & 0xFFu));
     out.push_back(static_cast<std::uint8_t>((size >> 16) & 0xFFu));
     out.push_back(static_cast<std::uint8_t>((size >> 24) & 0xFFu));
     out.insert(out.end(), actions.begin(), actions.end());
   }
-  out.push_back(0);
-  out.push_back(0);
-  out.push_back(0);
-  out.push_back(0);
+  push_flags(0);
   return out;
 }
 

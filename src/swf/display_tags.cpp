@@ -1,5 +1,6 @@
 #include "swf/display_tags.h"
 
+#include "swf/action_block.h"
 #include "swf/action_tags.h"
 
 #include <algorithm>
@@ -143,6 +144,7 @@ std::optional<PlaceObjectTag> parsePlaceObjectV1(std::span<const std::uint8_t> p
 
 std::optional<PlaceObjectTag> parsePlaceObjectV2Or3(TagCode code,
                                                     std::span<const std::uint8_t> payload,
+                                                    std::uint8_t swf_version,
                                                     Diagnostic* diagnostic) {
   ByteReader reader{payload};
   const bool v3 = code == TagCode::PlaceObject3;
@@ -302,7 +304,7 @@ std::optional<PlaceObjectTag> parsePlaceObjectV2Or3(TagCode code,
   }
   if (out.has_clip_actions) {
     std::size_t consumed = 0;
-    auto actions = parseClipActions(reader.rest(), consumed, diagnostic);
+    auto actions = parseClipActions(reader.rest(), swf_version, consumed, diagnostic);
     if (!actions) {
       return std::nullopt;
     }
@@ -540,7 +542,7 @@ std::optional<std::vector<Filter>> parseFilterListImpl(std::span<const std::uint
 
 /// Groups a sprite's control tags into frames.
 std::optional<std::vector<TimelineFrame>> groupFrames(
-    std::span<const std::uint8_t> tag_stream,
+    std::span<const std::uint8_t> tag_stream, std::uint8_t swf_version,
     std::vector<std::pair<std::string, std::uint16_t>>* labels, Diagnostic* diagnostic,
     std::vector<ActionCode>* init_actions = nullptr) {
   std::vector<TimelineFrame> frames;
@@ -560,7 +562,7 @@ std::optional<std::vector<TimelineFrame>> groupFrames(
       case TagCode::PlaceObject3: {
         // Each tag carries its own length, so one unreadable control record is
         // skipped in place instead of discarding the whole sprite.
-        auto place = parsePlaceObject(tag->code, payload, diagnostic);
+        auto place = parsePlaceObject(tag->code, payload, swf_version, diagnostic);
         if (!place) {
           break;
         }
@@ -583,13 +585,13 @@ std::optional<std::vector<TimelineFrame>> groupFrames(
         break;
       }
       case TagCode::DoAction: {
-        current.actions.emplace_back(payload.begin(), payload.end());
+        current.actions.push_back(decodeActionBlock(payload));
         break;
       }
       case TagCode::DoInitAction: {
         // The payload is a UI16 character id followed by the action block.
         if (init_actions != nullptr && payload.size() > 2) {
-          init_actions->emplace_back(payload.begin() + 2, payload.end());
+          init_actions->push_back(decodeActionBlock(payload.subspan(2)));
         }
         break;
       }
@@ -658,13 +660,14 @@ std::optional<Rgba> parseSetBackgroundColor(std::span<const std::uint8_t> payloa
 
 std::optional<PlaceObjectTag> parsePlaceObject(TagCode code,
                                                std::span<const std::uint8_t> payload,
+                                               std::uint8_t swf_version,
                                                Diagnostic* diagnostic) {
   switch (code) {
     case TagCode::PlaceObject:
       return parsePlaceObjectV1(payload, diagnostic);
     case TagCode::PlaceObject2:
     case TagCode::PlaceObject3:
-      return parsePlaceObjectV2Or3(code, payload, diagnostic);
+      return parsePlaceObjectV2Or3(code, payload, swf_version, diagnostic);
     default:
       return std::nullopt;
   }
@@ -695,6 +698,7 @@ std::optional<RemoveObjectTag> parseRemoveObject(TagCode code,
 }
 
 std::optional<SpriteDefinition> parseDefineSprite(std::span<const std::uint8_t> payload,
+                                                  std::uint8_t swf_version,
                                                   Diagnostic* diagnostic) {
   ByteReader reader{payload};
   SpriteDefinition out;
@@ -707,7 +711,8 @@ std::optional<SpriteDefinition> parseDefineSprite(std::span<const std::uint8_t> 
   out.sprite_id = *id;
   out.frame_count = *frames;
 
-  auto parsed = groupFrames(reader.rest(), &out.frame_labels, diagnostic, &out.init_actions);
+  auto parsed =
+      groupFrames(reader.rest(), swf_version, &out.frame_labels, diagnostic, &out.init_actions);
   if (!parsed) {
     return std::nullopt;
   }

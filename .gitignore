@@ -59,3 +59,6 @@ Thumbs.db
 
 # Agent workspace memory (local only)
 .openhands/
+
+# CTest artifacts
+Testing/

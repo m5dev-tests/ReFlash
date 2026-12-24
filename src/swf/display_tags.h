@@ -118,6 +118,7 @@ std::optional<Rgba> parseSetBackgroundColor(std::span<const std::uint8_t> payloa
 
 /// Parses PlaceObject/PlaceObject2/PlaceObject3 payloads. Nullopt for other tags.
 std::optional<PlaceObjectTag> parsePlaceObject(TagCode code, std::span<const std::uint8_t> payload,
+                                               std::uint8_t swf_version,
                                                Diagnostic* diagnostic = nullptr);
 
 /// Parses RemoveObject/RemoveObject2 payloads. Nullopt for other tags.
@@ -133,6 +134,7 @@ std::optional<std::vector<Filter>> parseFilterList(std::span<const std::uint8_t>
 
 /// Parses a DefineSprite payload, walking its nested control tags.
 std::optional<SpriteDefinition> parseDefineSprite(std::span<const std::uint8_t> payload,
+                                                  std::uint8_t swf_version,
                                                   Diagnostic* diagnostic = nullptr);
 
 std::optional<FrameLabelTag> parseFrameLabel(std::span<const std::uint8_t> payload,

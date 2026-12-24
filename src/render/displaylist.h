@@ -329,6 +329,10 @@ class TextDisplayObject : public DisplayObject {
   std::uint16_t cache_key_{0};
 };
 
+/// True when `point` (stage pixels) lands on this object's drawn content, or on
+/// the content of any of its descendants. Used for AVM1 clip hit testing.
+bool hitTestContent(const DisplayObject& object, const Mat2D& parent_world, Vec2 point);
+
 /// A placed DefineButton / DefineButton2.
 ///
 /// Buttons own one child per record for the state they are currently showing
@@ -491,6 +495,9 @@ class MovieClipObject final : public DisplayObjectContainer {
 
   /// Script runtime notified whenever the playhead enters a frame.
   void setFrameScriptHook(FrameScriptSink* sink) noexcept { frame_script_ = sink; }
+  /// Runs the current frame's actions when they have not run yet. Placement
+  /// installs the script hook after the clip has already entered frame 1.
+  void dispatchFrameActions();
   FrameScriptSink* frameScriptHook() const noexcept { return frame_script_; }
 
   /// Children that receive per-frame tick callbacks (AVM1 enterFrame handlers).
@@ -549,6 +556,9 @@ class MovieClipObject final : public DisplayObjectContainer {
   const std::vector<std::pair<std::string, std::uint16_t>>* labels_{nullptr};
   const PlaceHook* hook_{nullptr};
   FrameScriptSink* frame_script_{nullptr};
+  /// Frame whose actions were last dispatched, so a re-installed hook does not
+  /// run them twice.
+  std::uint16_t actions_frame_{0};
   std::vector<DisplayObject*> frame_listeners_;
   std::uint16_t loaded_frames_{1};
 };
@@ -586,7 +596,7 @@ struct MovieDefinition {
 std::optional<MovieDefinition> buildMovieDefinition(std::span<const std::uint8_t> tag_stream,
                                                     const swf::Rect& frame_size,
                                                     std::uint16_t declared_frames,
-                                                    float frame_rate,
+                                                    float frame_rate, std::uint8_t swf_version,
                                                     swf::Diagnostic* diagnostic = nullptr);
 
 /// Same, taking the header from an opened SWF reader.

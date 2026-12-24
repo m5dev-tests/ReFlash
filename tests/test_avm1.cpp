@@ -312,6 +312,47 @@ void testInterpreterFunction2Registers() {
   }
 }
 
+void testFunctionBodyUsesDefiningConstantPool() {
+  // A function body resolves pooled strings against the pool of the script that
+  // defined it, and PreloadThis puts the clip in register 1.
+  std::vector<std::uint8_t> body;
+  appendTags(body, actionWithPayload(0x96, {0x04, 0x01}));  // register 1
+  appendTags(body, actionPushConstants({0}));  // pooled "hit"
+  appendTags(body, actionWithPayload(0x96, {0x05, 0x01}));  // true
+  appendTags(body, actionSimple(0x4F));  // SetMember
+
+  std::vector<std::uint8_t> actions;
+  appendTags(actions, actionConstantPool({"hit", "mark"}));
+  appendTags(actions, actionDefineFunction2("mark", {}, 2, 0x0001, body));
+  appendTags(actions, actionSimple(0x17));  // Pop the function value
+  // CallFunction stack: numArgs, name.
+  appendTags(actions, actionPushInts({0}));
+  appendTags(actions, actionPushStrings({"mark"}));
+  appendTags(actions, actionSimple(0x3D));  // CallFunction
+  appendTags(actions, actionSimple(0x17));  // Pop the result
+  appendTags(actions, actionPushStrings({"this"}));
+  appendTags(actions, actionSimple(0x1C));  // GetVariable
+  appendTags(actions, actionPushStrings({"hit"}));
+  appendTags(actions, actionSimple(0x4E));  // GetMember
+  appendTags(actions, actionSimple(0x26));  // Trace
+
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(runtime.traceLog().size() == 1);
+  if (!runtime.traceLog().empty()) {
+    CHECK(runtime.traceLog()[0] == "true");
+  }
+}
+
 void testInterpreterMembersAndArrays() {
   // obj = {}; obj.n = 4; arr = [obj.n, 1]
   std::vector<std::uint8_t> actions;
@@ -677,6 +718,7 @@ int main() {
   testInterpreterBranch();
   testInterpreterFunction();
   testInterpreterFunction2Registers();
+  testFunctionBodyUsesDefiningConstantPool();
   testInterpreterMembersAndArrays();
   testRuntimeStopsTimeline();
   testRuntimeClipProperties();

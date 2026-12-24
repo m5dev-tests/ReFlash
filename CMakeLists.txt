@@ -71,6 +71,7 @@ add_library(reflash_core STATIC
   src/swf/display_tags.cpp
   src/swf/sound_tags.cpp
   src/swf/action_tags.cpp
+  src/swf/action_block.cpp
   src/render/displaylist.cpp
   src/avm/native/display_natives.cpp
   src/avm/native/bitmap_natives.cpp

@@ -59,35 +59,10 @@ std::vector<std::uint8_t> buttonMovie(const std::vector<std::uint8_t>& script,
   return buildMovie(swf::Rect{0, 4000, 0, 4000}, 24.0f, 1, tags);
 }
 
-/// CLIPACTIONS bytes: reserved/all-events word, then one record per handler.
+/// CLIPACTIONS bytes for the SWF 6+ layout the fixture movies use.
 std::vector<std::uint8_t> clipActions(
-    const std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>>& records) {
-  std::vector<std::uint8_t> out;
-  std::uint16_t all_events = 0;
-  for (const auto& [events, actions] : records) {
-    all_events = static_cast<std::uint16_t>(all_events | events);
-  }
-  const auto u16 = [&out](std::uint16_t value) {
-    out.push_back(static_cast<std::uint8_t>(value & 0xFFu));
-    out.push_back(static_cast<std::uint8_t>(value >> 8));
-  };
-  u16(all_events);
-  if ((all_events & 0x001Fu) != 0) {  // key events carry a key code word
-    u16(1);
-  }
-  for (const auto& [events, actions] : records) {
-    u16(events);
-    if ((events & 0x001Fu) != 0) {
-      u16(1);
-    }
-    const auto size = static_cast<std::uint32_t>(actions.size() + 1);
-    u16(static_cast<std::uint16_t>(size & 0xFFFFu));
-    u16(static_cast<std::uint16_t>(size >> 16));
-    out.insert(out.end(), actions.begin(), actions.end());
-    out.push_back(0);  // ActionEndFlag
-  }
-  u16(0);
-  return out;
+    const std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>>& records) {
+  return reflash::test::clipActionBlock(records);
 }
 
 struct Fixture {
@@ -159,6 +134,66 @@ void testButtonPressAndRelease() {
   runtime.mouseUp();
   const std::vector<std::string> outside{"rollOver", "press", "outside"};
   CHECK(runtime.traceLog() == outside);
+}
+
+/// A movie clip carrying `onPress`/`onRollOver` handler properties, the pattern
+/// SWF 5+ menu clips use instead of button conditions.
+void testClipMouseHandlers() {
+  // this.onPress = function() { trace("clipPress"); };
+  std::vector<std::uint8_t> script;
+  appendTags(script, actionPushStrings({"this"}));
+  appendTags(script, actionSimple(0x1C));  // GetVariable -> this
+  appendTags(script, actionPushStrings({"onRollOver"}));
+  appendTags(script, actionDefineFunction("", {}, traceOf("clipOver")));
+  appendTags(script, actionSimple(0x4F));  // SetMember
+  appendTags(script, actionPushStrings({"this"}));
+  appendTags(script, actionSimple(0x1C));
+  appendTags(script, actionPushStrings({"onPress"}));
+  appendTags(script, actionDefineFunction("", {}, traceOf("clipPress")));
+  appendTags(script, actionSimple(0x4F));
+  // this.onRollOver = function() { trace("clipOver"); };
+  appendTags(script, actionPushStrings({"this"}));
+
+  // The clip is a sprite wrapping the shape, so hit testing has to walk into it.
+  auto shape_tags = tagDefineShapeRect(5, swf::Rect{0, 2000, 0, 2000},
+                                       swf::Rgba{0, 0, 255, 255});
+  std::vector<std::uint8_t> sprite_body;
+  PlaceSpec inner;
+  inner.depth = 1;
+  inner.character_id = 5;
+  appendTags(sprite_body, tagPlaceObject2(inner));
+  appendTags(sprite_body, tagShowFrame());
+  auto tags = shape_tags;
+  appendTags(tags, tagDefineSprite(30, 1, sprite_body));
+
+  PlaceSpec place;
+  place.depth = 1;
+  place.character_id = 30;
+  place.name = "menu";
+  appendTags(tags, tagPlaceObject2(place));
+  appendTags(tags, tagDoAction(script));
+  appendTags(tags, tagShowFrame());
+
+  Fixture fixture{buildMovie(swf::Rect{0, 4000, 0, 4000}, 24.0f, 1, tags)};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  auto& runtime = *fixture.runtime;
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+
+  runtime.clearTraceLog();
+  runtime.mouseMove(50, 50);  // inside the 100x100 clip
+  runtime.mouseDown();
+  runtime.mouseUp();
+  runtime.mouseMove(300, 300);  // outside: roll-out only
+  const std::vector<std::string> expected{"clipOver", "clipPress"};
+  CHECK(runtime.traceLog() == expected);
+  if (runtime.traceLog() != expected) {
+    for (const auto& trace : runtime.traceLog()) {
+      std::fprintf(stderr, "    trace: %s\n", trace.c_str());
+    }
+  }
 }
 
 void testClipEventsAndKeyState() {
@@ -288,6 +323,7 @@ void testKeyObjectAndMouseCoordinates() {
 
 int main() {
   testButtonPressAndRelease();
+  testClipMouseHandlers();
   testClipEventsAndKeyState();
   testKeyObjectAndMouseCoordinates();
 

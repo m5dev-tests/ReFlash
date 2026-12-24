@@ -16,30 +16,34 @@ namespace swf {
 /// A block of AVM1 bytecode, kept as bytes so the interpreter owns decoding.
 using ActionCode = std::vector<std::uint8_t>;
 
-/// Clip event flags (SWF 6+ CLIPACTIONS, low word).
-enum ClipEvent : std::uint16_t {
-  ClipEventKeyUp = 0x0001,
-  ClipEventKeyDown = 0x0002,
-  ClipEventMouseUp = 0x0004,
-  ClipEventMouseDown = 0x0008,
-  ClipEventMouseMove = 0x0010,
-  ClipEventUnload = 0x0020,
-  ClipEventEnterFrame = 0x0040,
-  ClipEventLoad = 0x0080,
-  ClipEventDragOver = 0x0100,
-  ClipEventRollOut = 0x0200,
-  ClipEventRollOver = 0x0400,
-  ClipEventReleaseOutside = 0x0800,
-  ClipEventRelease = 0x1000,
-  ClipEventPress = 0x2000,
-  ClipEventInitialize = 0x4000,
-  ClipEventData = 0x8000,
+/// Clip event flags as stored in a CLIPACTIONS record. SWF 5 uses the low 16
+/// bits, SWF 6 widened the field to 32 bits and added the tail flags.
+enum ClipEvent : std::uint32_t {
+  ClipEventLoad = 1u << 0,
+  ClipEventEnterFrame = 1u << 1,
+  ClipEventUnload = 1u << 2,
+  ClipEventMouseMove = 1u << 3,
+  ClipEventMouseDown = 1u << 4,
+  ClipEventMouseUp = 1u << 5,
+  ClipEventKeyDown = 1u << 6,
+  ClipEventKeyUp = 1u << 7,
+  ClipEventData = 1u << 8,
+  ClipEventInitialize = 1u << 9,
+  ClipEventPress = 1u << 10,
+  ClipEventRelease = 1u << 11,
+  ClipEventReleaseOutside = 1u << 12,
+  ClipEventRollOver = 1u << 13,
+  ClipEventRollOut = 1u << 14,
+  ClipEventDragOver = 1u << 15,
+  ClipEventDragOut = 1u << 16,
+  ClipEventKeyPress = 1u << 17,
+  ClipEventConstruct = 1u << 18,
 };
 
 /// One CLIPACTIONRECORD: the events it fires on plus its action block.
 struct ClipActionRecord {
-  std::uint16_t events{0};
-  /// Present when a key event flag is set.
+  std::uint32_t events{0};
+  /// Present when ClipEventKeyPress is set.
   std::uint32_t key_code{0};
   ActionCode actions;
 };

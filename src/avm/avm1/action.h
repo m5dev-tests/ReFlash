@@ -40,6 +40,9 @@ class FunctionObject final : public avm2::ScriptObject {
     /// DefineFunction2 flag word (preload/suppress this, arguments, super, ...).
     std::uint16_t flags{0};
     std::uint8_t register_count{0};
+    /// Constant pool in scope where the function was defined; pooled string
+    /// pushes inside the body resolve against it.
+    std::vector<Atom> constant_pool;
   };
 
   FunctionObject(std::string name, Native native, Spec spec, std::vector<Atom> scope,
