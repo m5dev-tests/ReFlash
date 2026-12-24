@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -40,6 +42,7 @@ class CharacterDictionary {
   std::uint16_t uniqueId() const noexcept { return unique_id_; }
 
   void addShape(const swf::Shape& shape);
+  void addMorphShape(const swf::MorphShape& shape);
   void addSprite(swf::SpriteDefinition sprite);
   void addBitmap(swf::DecodedBitmap bitmap);
   void addFont(swf::Font font);
@@ -53,6 +56,7 @@ class CharacterDictionary {
   void mergeFontInfo(const swf::Font& info);
 
   const swf::Shape* findShape(CharacterId id) const;
+  const swf::MorphShape* findMorphShape(CharacterId id) const;
   const swf::SpriteDefinition* findSprite(CharacterId id) const;
   const Surface* findBitmap(CharacterId id) const;
   const swf::DecodedBitmap* findBitmapInfo(CharacterId id) const;
@@ -81,6 +85,7 @@ class CharacterDictionary {
   std::uint16_t unique_id_{nextUniqueId()};
   static std::uint16_t nextUniqueId();
   std::unordered_map<CharacterId, swf::Shape> shapes_;
+  std::unordered_map<CharacterId, swf::MorphShape> morph_shapes_;
   std::unordered_map<CharacterId, swf::SpriteDefinition> sprites_;
   std::unordered_map<CharacterId, swf::DecodedBitmap> bitmaps_;
   std::unordered_map<CharacterId, swf::Font> fonts_;
@@ -146,6 +151,10 @@ class DisplayObject {
   bool visible() const noexcept { return visible_; }
   void setVisible(bool visible) noexcept { visible_ = visible; }
 
+  /// Morph ratio from the placement record: 0 draws the start shape, 1 the end.
+  float ratio() const noexcept { return ratio_; }
+  void setRatio(float ratio) noexcept { ratio_ = ratio; }
+
   std::uint16_t clipDepth() const noexcept { return clip_depth_; }
   void setClipDepth(std::uint16_t clip_depth) noexcept { clip_depth_ = clip_depth; }
 
@@ -210,6 +219,7 @@ class DisplayObject {
   BlendMode blend_{BlendMode::Normal};
   bool visible_{true};
   std::uint16_t clip_depth_{0};
+  float ratio_{0.0f};
   bool fresh_{false};
   bool script_created_{false};
   DisplayObject* parent_{nullptr};
@@ -264,9 +274,15 @@ class DisplayObjectContainer : public DisplayObject {
 class ShapeObject final : public DisplayObject {
  public:
   ShapeObject(CharacterId character_id, const swf::Shape* shape);
+  /// A DefineMorphShape instance: `ratio()` picks the outline to draw.
+  ShapeObject(CharacterId character_id, const swf::MorphShape* morph);
 
   bool isShape() const noexcept override { return true; }
   const swf::Shape* shape() const noexcept { return shape_; }
+  const swf::MorphShape* morphShape() const noexcept { return morph_; }
+
+  /// Bounds in twips of the outline currently drawn.
+  swf::Rect shapeBounds() const;
 
   /// Rasterizes lazily at `scale` (stage pixels per SWF pixel) and caches the
   /// result until the requested scale changes. `bitmaps` resolves bitmap fills.
@@ -275,8 +291,10 @@ class ShapeObject final : public DisplayObject {
 
  private:
   const swf::Shape* shape_{nullptr};
+  const swf::MorphShape* morph_{nullptr};
   mutable std::optional<RasterResult> raster_;
   mutable float raster_scale_{0.0f};
+  mutable float raster_ratio_{-1.0f};
 };
 
 /// A placed bitmap (DefineBits*) or a script-created `Bitmap`: draws pixels.
@@ -492,8 +510,19 @@ class MovieClipObject final : public DisplayObjectContainer {
   std::uint16_t totalFrames() const noexcept { return total_frames_; }
   bool isPlaying() const noexcept { return playing_; }
 
-  void play() noexcept { playing_ = true; }
-  void stop() noexcept { playing_ = false; }
+  void play() noexcept {
+    if (std::getenv("REFLASH_TRACE_PLAY") != nullptr) {
+      std::fprintf(stderr, "[play] %s ptr=%p\n", name_.c_str(), static_cast<void*>(this));
+    }
+    playing_ = true;
+  }
+  void stop() noexcept {
+    if (std::getenv("REFLASH_TRACE_PLAY") != nullptr) {
+      std::fprintf(stderr, "[stop] %s ptr=%p frame=%u\n", name_.c_str(),
+                   static_cast<void*>(this), static_cast<unsigned>(current_frame_));
+    }
+    playing_ = false;
+  }
 
   /// Jumps to `frame` (1-based, clamped) or a label, rebuilding the display list
   /// from frame 1's control tags so it matches what Flash would show. Returns

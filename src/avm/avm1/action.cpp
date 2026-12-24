@@ -487,9 +487,28 @@ bool Machine::readPushValue(Code& code) {
       return true;
     }
     case 6: {
-      double value = 0.0;
-      if (!code.f64(value)) {
+      const auto bytes = code.take(8);
+      if (bytes.size() != 8) {
         return false;
+      }
+      std::uint64_t raw = 0;
+      for (int i = 0; i < 8; ++i) {
+        raw |= static_cast<std::uint64_t>(bytes[static_cast<std::size_t>(i)]) << (8 * i);
+      }
+      double value = 0.0;
+      std::memcpy(&value, &raw, sizeof value);
+      // A few SWF writers store doubles with their 32-bit halves swapped. Take
+      // that reading only when the plain one is denormal or absurd, so ordinary
+      // constants keep their exact bit pattern.
+      const double magnitude = std::abs(value);
+      if (magnitude != 0.0 && (magnitude < 1e-30 || magnitude > 1e30)) {
+        const std::uint64_t swapped = (raw << 32) | (raw >> 32);
+        double alternate = 0.0;
+        std::memcpy(&alternate, &swapped, sizeof alternate);
+        const double alternate_magnitude = std::abs(alternate);
+        if (alternate_magnitude > 1e-30 && alternate_magnitude < 1e30) {
+          value = alternate;
+        }
       }
       push(Atom::makeDouble(value));
       return true;

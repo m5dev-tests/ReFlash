@@ -645,6 +645,72 @@ void testContainers() {
   }
 }
 
+/// DefineMorphShape with one solid morph fill and a square start/end outline.
+///
+/// The `Offset` field counts from the end of the header to the end shape's bit
+/// counts, which is where the start shape's styles begin.
+std::vector<std::uint8_t> buildMorphShape() {
+  const swf::Rect start{0, 2000, 0, 2000};
+  const swf::Rect end{0, 4000, 0, 4000};
+
+  const auto square = [](BitWriter& writer, const swf::Rect& bounds, bool style_change) {
+    if (style_change) {
+      writer.ub(1, 0);  // TypeFlag
+      writer.ub(1, 0);  // StateNewStyles
+      writer.ub(1, 0);  // StateLineStyle
+      writer.ub(1, 0);  // StateFillStyle1
+      writer.ub(1, 1);  // StateFillStyle0
+      writer.ub(1, 1);  // StateMoveTo
+      writer.ub(5, 12);
+      writer.sb(12, bounds.xmin);
+      writer.sb(12, bounds.ymin);
+      writer.ub(1, 1);  // FillStyle0 = 1
+    }
+    const auto edge = [&writer](std::int32_t dx, std::int32_t dy) {
+      writer.ub(1, 1);   // TypeFlag
+      writer.ub(1, 1);   // StraightFlag
+      writer.ub(4, 8);   // NumBits field (10 bits per delta)
+      writer.ub(1, 1);   // GeneralLineFlag
+      writer.sb(10, dx);
+      writer.sb(10, dy);
+    };
+    edge(bounds.width(), 0);
+    edge(0, bounds.height());
+    edge(-bounds.width(), 0);
+    edge(0, -bounds.height());
+    writer.ub(1, 0);  // EndShapeRecord
+    writer.ub(5, 0);
+  };
+
+  BitWriter body;
+  body.u8(1);  // FillStyleCount
+  body.u8(static_cast<std::uint8_t>(swf::FillType::Solid));
+  body.rgba(swf::Rgba{0xFF, 0x00, 0x00, 0xFF});
+  body.rgba(swf::Rgba{0x00, 0x00, 0xFF, 0xFF});
+  body.u8(0);     // LineStyleCount
+  body.ub(4, 1);  // NumFillBits
+  body.ub(4, 0);  // NumLineBits
+  square(body, start, true);
+  body.align();
+  const auto start_bytes = body.data();
+
+  BitWriter tail;
+  tail.ub(4, 1);  // End NumFillBits
+  tail.ub(4, 0);  // End NumLineBits
+  square(tail, end, false);
+  tail.align();
+  const auto end_bytes = tail.data();
+
+  BitWriter writer;
+  writer.u16(9);
+  writer.rect(start);
+  writer.rect(end);
+  writer.u32(static_cast<std::uint32_t>(start_bytes.size()));
+  writer.append(start_bytes);
+  writer.append(end_bytes);
+  return writer.data();
+}
+
 void testShape3() {
   const auto payload = buildShape3();
   swf::Diagnostic diagnostic;
@@ -703,6 +769,37 @@ void testShape3() {
   }
 }
 
+void testMorphShape() {
+  const auto payload = buildMorphShape();
+  swf::Diagnostic diagnostic;
+  const auto morph = swf::parseMorphShape(payload, swf::TagCode::DefineMorphShape, &diagnostic);
+  CHECK(morph.has_value());
+  if (!morph) {
+    std::fprintf(stderr, "  %s\n", diagnostic.message.c_str());
+    return;
+  }
+
+  CHECK(morph->character_id == 9);
+  CHECK(morph->bounds == (swf::Rect{0, 2000, 0, 2000}));
+  CHECK(morph->end_bounds == (swf::Rect{0, 4000, 0, 4000}));
+
+  CHECK(morph->start.fill_styles.size() == 1);
+  CHECK(morph->start.fill_styles[0].type == swf::FillType::Solid);
+  CHECK(morph->start.fill_styles[0].color == (swf::Rgba{0xFF, 0x00, 0x00, 0xFF}));
+  CHECK(morph->start.line_styles.empty());
+
+  CHECK(morph->start.records.size() == 5);
+  CHECK(morph->start.straightEdgeCount() == 4);
+  CHECK(morph->end.records.size() == 4);
+  CHECK(morph->end.straightEdgeCount() == 4);
+  // The end half inherits the start style arrays.
+  CHECK(morph->end.fill_styles.size() == 1);
+
+  const auto mid = swf::interpolateMorph(*morph, 0.5f);
+  CHECK(mid.bounds == (swf::Rect{0, 3000, 0, 3000}));
+  CHECK(mid.straightEdgeCount() == 4);
+}
+
 void testShape4() {
   const auto payload = buildShape4();
   swf::Diagnostic diagnostic;
@@ -758,6 +855,7 @@ int main() {
   testContainers();
   testShape3();
   testShape4();
+  testMorphShape();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);

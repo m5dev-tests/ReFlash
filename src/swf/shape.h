@@ -154,6 +154,25 @@ struct Shape {
   std::size_t edgeCount() const noexcept { return straightEdgeCount() + curvedEdgeCount(); }
 };
 
+/// A DefineMorphShape/DefineMorphShape2 character: two parallel shapes plus the
+/// ratio that selects between them. Placement `ratio` values animate the morph.
+struct MorphShape {
+  std::uint16_t character_id{0};
+  Rect bounds{};
+  Rect end_bounds{};
+  /// Start geometry and the start half of every fill/line style.
+  Shape start{};
+  /// End geometry; its styles mirror `start` and are kept for symmetry.
+  Shape end{};
+};
+
+/// Parses the payload of a DefineMorphShape (tag 46) or DefineMorphShape2 (84).
+std::optional<MorphShape> parseMorphShape(std::span<const std::uint8_t> data, TagCode code,
+                                          Diagnostic* diagnostic = nullptr);
+
+/// The shape a morph character draws at `ratio` (0 = start, 1 = end).
+Shape interpolateMorph(const MorphShape& morph, float ratio);
+
 /// Parses one font glyph: a SHAPE record with no style arrays and no bounds.
 ///
 /// Glyph outlines carry no colours, so the result has a single solid white fill

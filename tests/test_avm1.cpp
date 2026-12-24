@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
@@ -171,6 +172,22 @@ void testButtonParsing() {
     CHECK(button->conditions[0].conditions == swf::ButtonOverUpToOverDown);
     CHECK(button->conditions[0].actions == actionSimple(0x07));
   }
+}
+
+/// ActionPush of one type-6 double, given its raw little-endian bit pattern.
+std::vector<std::uint8_t> actionPushDoubleBits(std::uint64_t bits) {
+  std::vector<std::uint8_t> out{0x96, 0x09, 0x00, 0x06};
+  for (int i = 0; i < 8; ++i) {
+    out.push_back(static_cast<std::uint8_t>((bits >> (8 * i)) & 0xFFu));
+  }
+  return out;
+}
+
+std::uint64_t doubleBits(double value) {
+  std::uint64_t bits = 0;
+  static_assert(sizeof bits == sizeof value);
+  std::memcpy(&bits, &value, sizeof bits);
+  return bits;
 }
 
 // --- interpreter -----------------------------------------------------------
@@ -1170,6 +1187,95 @@ void testByteSizeGettersReportBytes() {
 
 }  // namespace
 
+void testMathGlobal() {
+  // x = Math.floor(2.7); y = Math.atan2(1, 1) * 180 / Math.PI
+  std::vector<std::uint8_t> actions;
+  appendTags(actions, actionPushStrings({"x"}));
+  appendTags(actions, actionPushDoubleBits(doubleBits(2.7)));
+  appendTags(actions, actionPushInts({1}));  // argument count
+  appendTags(actions, actionPushStrings({"Math"}));
+  appendTags(actions, actionSimple(0x1C));  // GetVariable
+  appendTags(actions, actionPushStrings({"floor"}));
+  appendTags(actions, actionSimple(0x52));  // CallMethod
+  appendTags(actions, actionSimple(0x1D));  // SetVariable
+
+  appendTags(actions, actionPushStrings({"y"}));
+  appendTags(actions, actionPushInts({1, 1, 2}));
+  appendTags(actions, actionPushStrings({"Math"}));
+  appendTags(actions, actionSimple(0x1C));  // GetVariable
+  appendTags(actions, actionPushStrings({"atan2"}));
+  appendTags(actions, actionSimple(0x52));  // CallMethod
+  appendTags(actions, actionPushInts({180}));
+  appendTags(actions, actionSimple(0x0C));  // Multiply
+  appendTags(actions, actionPushStrings({"Math"}));
+  appendTags(actions, actionSimple(0x1C));  // GetVariable
+  appendTags(actions, actionPushStrings({"PI"}));
+  appendTags(actions, actionSimple(0x4E));  // GetMember
+  appendTags(actions, actionSimple(0x0D));  // Divide
+  appendTags(actions, actionSimple(0x1D));  // SetVariable
+
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  fixture.stage->root().rebuild();
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+
+  const auto target = runtime.clipValue(fixture.stage->root());
+  const auto floor_value = runtime.getMember(target, "x");
+  CHECK(floor_value.isNumber());
+  CHECK(floor_value.asDouble() == 2.0);
+  const auto atan_value = runtime.getMember(target, "y");
+  CHECK(atan_value.isNumber());
+  CHECK(std::abs(atan_value.asDouble() - 45.0) < 1e-9);
+}
+
+void testSwappedDoubleConstant() {
+  // Some SWF writers store doubles with their 32-bit halves swapped; the plain
+  // reading of this one is a denormal, so the swapped value has to win.
+  const std::uint64_t swapped = (doubleBits(0.017453292519943295) << 32) |
+                                (doubleBits(0.017453292519943295) >> 32);
+  std::vector<std::uint8_t> actions;
+  appendTags(actions, actionPushStrings({"rad"}));
+  appendTags(actions, actionPushDoubleBits(swapped));
+  appendTags(actions, actionSimple(0x1D));  // SetVariable
+  // Ordinary constants keep their exact bits.
+  appendTags(actions, actionPushStrings({"half"}));
+  appendTags(actions, actionPushDoubleBits(doubleBits(0.5)));
+  appendTags(actions, actionSimple(0x1D));  // SetVariable
+
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  fixture.stage->root().rebuild();
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+
+  const auto target = runtime.clipValue(fixture.stage->root());
+  const auto radians = runtime.getMember(target, "rad");
+  CHECK(radians.isNumber());
+  CHECK(std::abs(radians.asDouble() - 0.017453292519943295) < 1e-15);
+  const auto half = runtime.getMember(target, "half");
+  CHECK(half.isNumber());
+  CHECK(half.asDouble() == 0.5);
+}
+
 int main() {
   testDoActionParsing();
   testClipActionsParsing();
@@ -1197,6 +1303,8 @@ int main() {
   testGetPropertyResolvesTargetPaths();
   testScriptGotoAndPlayFromCurrentFrame();
   testGotoForwardSkipsIntermediateFrameActions();
+  testMathGlobal();
+  testSwappedDoubleConstant();
 
   if (g_failures == 0) {
     std::printf("avm1: all checks passed\n");

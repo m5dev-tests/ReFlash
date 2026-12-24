@@ -1,7 +1,9 @@
 #include "avm/avm1/clip.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <fstream>
 #include <cmath>
 #include <string>
@@ -248,6 +250,88 @@ void Runtime::buildGlobals() {
                                    runtime.stopAllSounds();
                                    return Atom::undefined();
                                  }));
+
+  // Math: AS1/AS2 exposes the ECMAScript functions and constants. Games lean on
+  // it heavily for rotation maths, so an absent Math silently breaks scripts.
+  {
+    Atom math = makeObject();
+    if (auto* object = asScriptObject(math)) {
+      const auto add = [object](std::string_view name, FunctionObject::Native body) {
+        object->setProperty(nullptr, internName(name),
+                            FunctionObject::makeNative(std::string{name}, std::move(body)));
+      };
+      const auto unary = [&add](std::string_view name, double (*fn)(double)) {
+        add(name, [fn](Runtime&, Atom, std::span<const Atom> args) {
+          return Atom::makeDouble(fn(args.empty() ? std::nan("") : toNumber(args[0])));
+        });
+      };
+      unary("abs", [](double value) { return std::fabs(value); });
+      unary("acos", [](double value) { return std::acos(value); });
+      unary("asin", [](double value) { return std::asin(value); });
+      unary("atan", [](double value) { return std::atan(value); });
+      unary("ceil", [](double value) { return std::ceil(value); });
+      unary("cos", [](double value) { return std::cos(value); });
+      unary("exp", [](double value) { return std::exp(value); });
+      unary("floor", [](double value) { return std::floor(value); });
+      unary("log", [](double value) { return std::log(value); });
+      unary("sin", [](double value) { return std::sin(value); });
+      unary("sqrt", [](double value) { return std::sqrt(value); });
+      unary("tan", [](double value) { return std::tan(value); });
+      // AS1 rounds halves towards +infinity, unlike C's round().
+      unary("round", [](double value) { return std::floor(value + 0.5); });
+
+      add("atan2", [](Runtime&, Atom, std::span<const Atom> args) {
+        const double y = args.empty() ? std::nan("") : toNumber(args[0]);
+        const double x = args.size() > 1 ? toNumber(args[1]) : std::nan("");
+        return Atom::makeDouble(std::atan2(y, x));
+      });
+      add("pow", [](Runtime&, Atom, std::span<const Atom> args) {
+        const double base = args.empty() ? std::nan("") : toNumber(args[0]);
+        const double exponent = args.size() > 1 ? toNumber(args[1]) : std::nan("");
+        return Atom::makeDouble(std::pow(base, exponent));
+      });
+      add("max", [](Runtime&, Atom, std::span<const Atom> args) {
+        double result = -std::numeric_limits<double>::infinity();
+        for (const auto& arg : args) {
+          const double value = toNumber(arg);
+          if (std::isnan(value)) {
+            return Atom::makeDouble(std::nan(""));
+          }
+          result = std::fmax(result, value);
+        }
+        return Atom::makeDouble(result);
+      });
+      add("min", [](Runtime&, Atom, std::span<const Atom> args) {
+        double result = std::numeric_limits<double>::infinity();
+        for (const auto& arg : args) {
+          const double value = toNumber(arg);
+          if (std::isnan(value)) {
+            return Atom::makeDouble(std::nan(""));
+          }
+          result = std::fmin(result, value);
+        }
+        return Atom::makeDouble(result);
+      });
+      add("random", [](Runtime&, Atom, std::span<const Atom>) {
+        // Deterministic PRNG so a scripted run replays identically.
+        static std::uint64_t state = 0x2545F4914F6CDD1Dull;
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return Atom::makeDouble(static_cast<double>(state >> 11) / 9007199254740992.0);
+      });
+
+      object->setProperty(nullptr, internName("E"), Atom::makeDouble(2.718281828459045));
+      object->setProperty(nullptr, internName("LN10"), Atom::makeDouble(2.302585092994046));
+      object->setProperty(nullptr, internName("LN2"), Atom::makeDouble(0.6931471805599453));
+      object->setProperty(nullptr, internName("LOG10E"), Atom::makeDouble(0.4342944819032518));
+      object->setProperty(nullptr, internName("LOG2E"), Atom::makeDouble(1.4426950408889634));
+      object->setProperty(nullptr, internName("PI"), Atom::makeDouble(3.141592653589793));
+      object->setProperty(nullptr, internName("SQRT1_2"), Atom::makeDouble(0.7071067811865476));
+      object->setProperty(nullptr, internName("SQRT2"), Atom::makeDouble(1.4142135623730951));
+      setGlobal("Math", math);
+    }
+  }
 
   // Key: isDown/getCode plus the onKeyDown/onKeyUp listener list.
   {
@@ -531,6 +615,10 @@ void Runtime::fireClipHandler(DisplayObject& object, std::string_view handler) {
     return;
   }
   const Atom callback = getMember(target, handler);
+  if (std::getenv("REFLASH_TRACE_INPUT") != nullptr) {
+    std::fprintf(stderr, "[handler] %s .%s function=%d\n", object.name().c_str(),
+                 std::string(handler).c_str(), isFunction(callback) ? 1 : 0);
+  }
   if (isFunction(callback)) {
     (void)callFunction(callback, target, {});
   }
@@ -962,6 +1050,46 @@ ButtonObject* findButton(const DisplayObject& object, const Mat2D& parent_world,
   return nullptr;
 }
 
+void dumpShapeBoxes(const DisplayObject& object, const Mat2D& parent_world, int depth) {
+  const Mat2D world = parent_world * object.transform();
+  if (object.isShape()) {
+    const auto* dictionary = object.dictionary();
+    const auto* shape = dictionary != nullptr ? dictionary->findShape(object.characterId()) : nullptr;
+    if (shape != nullptr) {
+      const auto& b = shape->bounds;
+      float xs[4] = {0, 0, 0, 0};
+      float ys[4] = {0, 0, 0, 0};
+      const float tw[4][2] = {{static_cast<float>(b.xmin), static_cast<float>(b.ymin)},
+                              {static_cast<float>(b.xmax), static_cast<float>(b.ymin)},
+                              {static_cast<float>(b.xmax), static_cast<float>(b.ymax)},
+                              {static_cast<float>(b.xmin), static_cast<float>(b.ymax)}};
+      for (int i = 0; i < 4; ++i) {
+        const auto p = world.apply(Vec2{tw[i][0] / swf::kTwipsPerPixel, tw[i][1] / swf::kTwipsPerPixel});
+        xs[i] = p.x;
+        ys[i] = p.y;
+      }
+      std::fprintf(stderr, "%*sshape id=%u bbox=(%.0f,%.0f)-(%.0f,%.0f)\n", depth * 2, "",
+                   static_cast<unsigned>(object.characterId()),
+                   static_cast<double>(*std::min_element(xs, xs + 4)),
+                   static_cast<double>(*std::min_element(ys, ys + 4)),
+                   static_cast<double>(*std::max_element(xs, xs + 4)),
+                   static_cast<double>(*std::max_element(ys, ys + 4)));
+    }
+  }
+  if (object.isContainer()) {
+    for (const auto& child : static_cast<const DisplayObjectContainer&>(object).children()) {
+      if (child != nullptr) {
+        dumpShapeBoxes(*child, world, depth + 1);
+      }
+    }
+  }
+}
+Vec2 pointInObjectSpaceLocal(const DisplayObject& object, const Mat2D& parent_world, Vec2 point) {
+  const Mat2D world = parent_world * object.transform();
+  const auto inverse = world.inverse();
+  return inverse ? inverse->apply(point) : point;
+}
+
 /// Topmost clip under `point` for which `wants` is true. Clips that only wrap
 /// other interactive clips are skipped so the innermost one wins.
 DisplayObject* findClip(const DisplayObject& object, const Mat2D& parent_world, Vec2 point,
@@ -976,8 +1104,22 @@ DisplayObject* findClip(const DisplayObject& object, const Mat2D& parent_world, 
       return found;
     }
   }
-  if (wants(object) && hitTestContent(object, parent_world, point)) {
-    return const_cast<DisplayObject*>(&object);
+  const bool wants_object = wants(object);
+  if (wants_object) {
+    const bool hit = hitTestContent(object, parent_world, point);
+    if (std::getenv("REFLASH_TRACE_INPUT") != nullptr) {
+      const auto local = pointInObjectSpaceLocal(object, parent_world, point);
+      std::fprintf(stderr, "[hit] %s id=%u depth=%d wants=1 hit=%d pt=(%.1f,%.1f) local=(%.1f,%.1f)\n",
+                   object.name().c_str(), static_cast<unsigned>(object.characterId()),
+                   static_cast<int>(object.depth()), hit ? 1 : 0, point.x, point.y, local.x,
+                   local.y);
+      if (!hit) {
+        dumpShapeBoxes(object, parent_world, 1);
+      }
+    }
+    if (hit) {
+      return const_cast<DisplayObject*>(&object);
+    }
   }
   return nullptr;
 }
@@ -1325,6 +1467,9 @@ bool Runtime::loadMovieInto(DisplayObject& clip, std::string_view url) {
     return false;
   }
   const std::string resolved = resolveUrl(url);
+  if (std::getenv("REFLASH_TRACE_PLAY") != nullptr) {
+    std::fprintf(stderr, "[load] %s -> %s\n", target->name().c_str(), resolved.c_str());
+  }
   std::optional<std::vector<std::uint8_t>> bytes;
   if (loader_) {
     bytes = loader_(resolved);

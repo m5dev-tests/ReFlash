@@ -137,6 +137,9 @@ void applyPlaceFields(DisplayObject& object, const swf::PlaceObjectTag& place) {
   if (place.has_visible) {
     object.setVisible(place.visible);
   }
+  if (place.has_ratio) {
+    object.setRatio(static_cast<float>(place.ratio) / 65535.0f);
+  }
 }
 
 }  // namespace
@@ -152,6 +155,10 @@ void CharacterDictionary::addShape(const swf::Shape& shape) {
   shapes_[shape.character_id] = shape;
 }
 
+void CharacterDictionary::addMorphShape(const swf::MorphShape& shape) {
+  morph_shapes_[shape.character_id] = shape;
+}
+
 void CharacterDictionary::addSprite(swf::SpriteDefinition sprite) {
   const auto id = sprite.sprite_id;
   sprites_[id] = std::move(sprite);
@@ -160,6 +167,11 @@ void CharacterDictionary::addSprite(swf::SpriteDefinition sprite) {
 const swf::Shape* CharacterDictionary::findShape(CharacterId id) const {
   const auto found = shapes_.find(id);
   return found != shapes_.end() ? &found->second : nullptr;
+}
+
+const swf::MorphShape* CharacterDictionary::findMorphShape(CharacterId id) const {
+  const auto found = morph_shapes_.find(id);
+  return found != morph_shapes_.end() ? &found->second : nullptr;
 }
 
 const swf::SpriteDefinition* CharacterDictionary::findSprite(CharacterId id) const {
@@ -418,11 +430,22 @@ void DisplayObjectContainer::advanceChildren() {
 ShapeObject::ShapeObject(CharacterId character_id, const swf::Shape* shape)
     : DisplayObject(character_id), shape_(shape) {}
 
+ShapeObject::ShapeObject(CharacterId character_id, const swf::MorphShape* morph)
+    : DisplayObject(character_id), morph_(morph) {}
+
+swf::Rect ShapeObject::shapeBounds() const {
+  if (morph_ != nullptr) {
+    return swf::interpolateMorph(*morph_, ratio()).bounds;
+  }
+  return shape_ != nullptr ? shape_->bounds : swf::Rect{};
+}
+
 const RasterResult* ShapeObject::raster(float scale, const CharacterDictionary* bitmaps) const {
-  if (shape_ == nullptr) {
+  if (shape_ == nullptr && morph_ == nullptr) {
     return nullptr;
   }
-  if (raster_.has_value() && raster_scale_ == scale) {
+  const float morph_ratio = morph_ != nullptr ? ratio() : 0.0f;
+  if (raster_.has_value() && raster_scale_ == scale && raster_ratio_ == morph_ratio) {
     return &*raster_;
   }
   RasterOptions options;
@@ -431,14 +454,20 @@ const RasterResult* ShapeObject::raster(float scale, const CharacterDictionary* 
   if (bitmaps != nullptr) {
     options.bitmap_lookup = [bitmaps](std::uint16_t id) { return bitmaps->findBitmap(id); };
   }
-  auto result = rasterizeShape(*shape_, options);
+  // Morph outlines slide with the placement ratio, so the geometry is rebuilt
+  // per ratio and cached alongside the scale.
+  const swf::Shape morphed =
+      morph_ != nullptr ? swf::interpolateMorph(*morph_, morph_ratio) : swf::Shape{};
+  auto result = rasterizeShape(morph_ != nullptr ? morphed : *shape_, options);
   if (!result) {
     raster_.reset();
     raster_scale_ = 0.0f;
+    raster_ratio_ = -1.0f;
     return nullptr;
   }
   raster_ = std::move(*result);
   raster_scale_ = scale;
+  raster_ratio_ = morph_ratio;
   return &*raster_;
 }
 
@@ -577,6 +606,10 @@ void MovieClipObject::dispatchFrameActions() {
     return;
   }
   actions_frame_ = current_frame_;
+  if (std::getenv("REFLASH_TRACE_PLAY") != nullptr) {
+    std::fprintf(stderr, "[actions] %s frame=%u\n", name_.c_str(),
+                 static_cast<unsigned>(current_frame_));
+  }
   frame_script_->onFrameActions(*this, (*frames_)[index]);
 }
 
@@ -629,12 +662,19 @@ void MovieClipObject::advanceFrame() {
     return;
   }
   if (playing_ && frames_ != nullptr && !frames_->empty()) {
-    const auto next = current_frame_ >= total_frames_ ? std::uint16_t{1}
-                                                     : static_cast<std::uint16_t>(current_frame_ + 1);
+    const bool wraps = current_frame_ >= total_frames_;
+    const auto next = wraps ? std::uint16_t{1}
+                            : static_cast<std::uint16_t>(current_frame_ + 1);
     // A one-frame timeline stays on frame 1; re-entering it would re-run its
     // actions every tick.
     if (next != current_frame_) {
-      enterFrame(next);
+      if (wraps) {
+        // Playback past the last frame restarts at frame 1 with the display list
+        // rebuilt, so objects placed only in later frames disappear.
+        seekTo(1, playing_);
+      } else {
+        enterFrame(next);
+      }
       if (!isDisplayObjectAlive(this)) {
         return;
       }
@@ -650,6 +690,10 @@ void MovieClipObject::advanceFrame() {
 }
 
 void MovieClipObject::rebuild() {
+  if (std::getenv("REFLASH_TRACE_PLAY") != nullptr) {
+    std::fprintf(stderr, "[rebuild] %s frame=%u\n", name_.c_str(),
+                 static_cast<unsigned>(current_frame_));
+  }
   const std::uint16_t frame = current_frame_ == 0 ? std::uint16_t{1} : current_frame_;
   const bool play = playing_;
   resetTimeline();
@@ -669,6 +713,7 @@ void MovieClipObject::adoptTimeline(const CharacterDictionary& dictionary,
   total_frames_ = std::max<std::uint16_t>(1, total_frames);
   labels_ = labels;
   current_frame_ = 0;
+  actions_frame_ = 0;
   loaded_frames_ = 1;
   playing_ = true;
   setDictionary(&dictionary);
@@ -774,6 +819,9 @@ namespace {
 swf::Rect characterBounds(const CharacterDictionary& dictionary, CharacterId id) {
   if (const auto* shape = dictionary.findShape(id)) {
     return shape->bounds;
+  }
+  if (const auto* morph = dictionary.findMorphShape(id)) {
+    return morph->bounds;
   }
   if (const auto* sprite = dictionary.findSprite(id)) {
     // A sprite's bounds are not tracked yet; treat it as covering its stage.
@@ -1082,6 +1130,8 @@ std::unique_ptr<DisplayObject> MovieClipObject::createObject(
     created = std::move(clip);
   } else if (const auto* shape = dictionary_->findShape(character_id)) {
     created = std::make_unique<ShapeObject>(character_id, shape);
+  } else if (const auto* morph = dictionary_->findMorphShape(character_id)) {
+    created = std::make_unique<ShapeObject>(character_id, morph);
   } else if (const auto* bitmap = dictionary_->findBitmap(character_id)) {
     created = std::make_unique<BitmapObject>(character_id, bitmap);
   } else if (const auto* text = dictionary_->findText(character_id)) {
@@ -1198,6 +1248,17 @@ std::optional<MovieDefinition> buildMovieDefinition(std::span<const std::uint8_t
           break;
         }
         movie.characters.addShape(*shape);
+        break;
+      }
+      case swf::TagCode::DefineMorphShape:
+      case swf::TagCode::DefineMorphShape2: {
+        swf::Diagnostic morph_diagnostic;
+        auto morph = swf::parseMorphShape(payload, tag->code, &morph_diagnostic);
+        if (!morph) {
+          movie.skipped_characters.push_back(std::move(morph_diagnostic));
+          break;
+        }
+        movie.characters.addMorphShape(*morph);
         break;
       }
       case swf::TagCode::JPEGTables: {
@@ -1570,14 +1631,16 @@ std::optional<BoundsRect> localPixelBounds(const DisplayObject& object,
                                            const CharacterDictionary& characters, float scale) {
   const CharacterDictionary& dict = object.dictionary() != nullptr ? *object.dictionary() : characters;
   if (object.isShape()) {
-    const auto* shape = dict.findShape(object.characterId());
-    if (shape == nullptr) {
+    const auto& shape_object = static_cast<const ShapeObject&>(object);
+    const swf::Rect bounds = shape_object.shapeBounds();
+    if (dict.findShape(object.characterId()) == nullptr &&
+        dict.findMorphShape(object.characterId()) == nullptr) {
       return std::nullopt;
     }
-    return BoundsRect{static_cast<float>(shape->bounds.xmin) * kTwipsToPixels,
-                      static_cast<float>(shape->bounds.ymin) * kTwipsToPixels,
-                      static_cast<float>(shape->bounds.xmax) * kTwipsToPixels,
-                      static_cast<float>(shape->bounds.ymax) * kTwipsToPixels};
+    return BoundsRect{static_cast<float>(bounds.xmin) * kTwipsToPixels,
+                      static_cast<float>(bounds.ymin) * kTwipsToPixels,
+                      static_cast<float>(bounds.xmax) * kTwipsToPixels,
+                      static_cast<float>(bounds.ymax) * kTwipsToPixels};
   }
   if (object.isBitmap()) {
     const Surface* bitmap = static_cast<const BitmapObject&>(object).bitmap();
