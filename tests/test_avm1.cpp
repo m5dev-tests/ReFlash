@@ -424,6 +424,54 @@ void testSelfReferencingGotoDoesNotRecurse() {
   CHECK(root.isPlaying());
 }
 
+void testScriptOnEnterFrameTicks() {
+  // this.onEnterFrame = function () { count = 1; };
+  // Handlers installed from script tick once per frame; without that the
+  // hoshi1 preloader waits forever for a progress check that never runs.
+  std::vector<std::uint8_t> body = actionPushInts({1});
+  appendTags(body, actionPushStrings({"count"}));
+  appendTags(body, actionSimple(0x1D));  // SetVariable
+
+  const auto body_size = static_cast<std::uint16_t>(body.size());
+  std::vector<std::uint8_t> actions = actionPushStrings({"this"});
+  appendTags(actions, actionSimple(0x1C));  // GetVariable
+  appendTags(actions, actionPushStrings({"onEnterFrame"}));
+  // DefineFunction2: empty name, no parameters, one register. The body follows
+  // the header rather than living inside the action length.
+  appendTags(actions, actionWithPayload(0x8E, {0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+                                               static_cast<std::uint8_t>(body_size & 0xFF),
+                                               static_cast<std::uint8_t>(body_size >> 8)}));
+  appendTags(actions, body);
+  appendTags(actions, actionSimple(0x4F));  // SetMember
+
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 2, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  auto& root = fixture.stage->root();
+  root.rebuild();
+  runtime.runFrameActions(root, fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(runtime.getVariable("count", {}, reflash::Atom::undefined()).isUndefined());
+
+  for (int tick = 0; tick < 2; ++tick) {
+    fixture.stage->advanceFrame();
+  }
+  checkNoWarnings(runtime, __LINE__);
+  // The only writer of `count` is the installed handler, so a value here means
+  // the runtime ticked it.
+  const reflash::Atom count = runtime.getVariable("count", {}, runtime.clipValue(root));
+  CHECK(count.toNumber() == 1.0);
+}
+
 void testRuntimeClipProperties() {
   // _x = 40; _alpha = 50 on a placed clip, via SetProperty.
   auto tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{1, 2, 3, 255});
@@ -585,6 +633,7 @@ int main() {
   testRuntimeInterval();
   testRuntimeVariableBoundText();
   testSelfReferencingGotoDoesNotRecurse();
+  testScriptOnEnterFrameTicks();
   testRuntimeTargetResolution();
 
   if (g_failures == 0) {

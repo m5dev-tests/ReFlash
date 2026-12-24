@@ -1675,6 +1675,13 @@ void Runtime::onFrameActions(MovieClipObject& clip, const swf::TimelineFrame& fr
       fireClipEvent(*listener, swf::ClipEventEnterFrame);
     }
   }
+  // A handler assigned from script (`clip.onEnterFrame = function () {...}`)
+  // ticks once per frame, after the timeline's own actions.
+  const Atom clip_atom = clipValue(clip);
+  const Atom handler = getMember(clip_atom, "onEnterFrame");
+  if (isFunction(handler)) {
+    (void)callFunction(handler, clip_atom, {});
+  }
 }
 
 // --- clip properties -------------------------------------------------------

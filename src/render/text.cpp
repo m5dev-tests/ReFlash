@@ -19,7 +19,7 @@ namespace reflash {
 namespace {
 
 /// Built-in device font: 3x5 glyph cells, one digit per row, where the digit is
-/// a 3-bit column mask (bit 0 = leftmost pixel). Lowercase folds to uppercase
+/// a 3-bit column mask (bit 0 = rightmost pixel). Lowercase folds to uppercase
 /// so a 3x5 grid stays legible; anything unmapped draws a hollow box.
 constexpr std::string_view kTinyGlyphs[] = {
     "00000",  // ' '
@@ -353,7 +353,8 @@ void TextMetrics::draw(Surface& target, char ch, float pen_px, float baseline_px
     for (int row = 0; row < 5; ++row) {
       const unsigned mask = static_cast<unsigned>(glyph[static_cast<std::size_t>(row)] - '0');
       for (int column = 0; column < 3; ++column) {
-        if ((mask & (1u << column)) == 0) {
+        // The masks are written with bit 0 on the right, so read them mirrored.
+        if ((mask & (1u << (2 - column))) == 0) {
           continue;
         }
         for (int y = 0; y < cell_px; ++y) {
