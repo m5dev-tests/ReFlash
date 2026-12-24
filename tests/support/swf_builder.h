@@ -926,6 +926,9 @@ struct ButtonSpec {
   std::vector<std::tuple<std::uint8_t, std::uint16_t, std::uint16_t>> records;
   /// (conditions, actions)
   std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>> conditions;
+  /// Write the last condition with CondActionSize 0 and no list terminator,
+  /// the way some producers emit a single click handler.
+  bool zero_cond_size{false};
 };
 
 inline std::vector<std::uint8_t> tagDefineButton2(const ButtonSpec& spec) {
@@ -946,21 +949,27 @@ inline std::vector<std::uint8_t> tagDefineButton2(const ButtonSpec& spec) {
   }
   writer.u8(0);  // end of records
   std::vector<std::uint8_t> payload = writer.data();
-  // Measured from the end of the ActionOffset field.
-  const auto action_offset = static_cast<std::uint16_t>(payload.size() - 5);
+  // Measured from the start of the ActionOffset field.
+  const auto action_offset = static_cast<std::uint16_t>(payload.size() - 3);
   payload[action_offset_position] = static_cast<std::uint8_t>(action_offset & 0xFFu);
   payload[action_offset_position + 1] = static_cast<std::uint8_t>(action_offset >> 8);
-  for (const auto& [conditions, actions] : spec.conditions) {
+  for (std::size_t i = 0; i < spec.conditions.size(); ++i) {
+    const auto& [conditions, actions] = spec.conditions[i];
+    const bool last = i + 1 == spec.conditions.size();
     // CondActionSize counts the size field and the condition word.
-    const auto size = static_cast<std::uint16_t>(actions.size() + 4);
+    const auto size = static_cast<std::uint16_t>(spec.zero_cond_size && last
+                                                     ? 0
+                                                     : actions.size() + 4);
     payload.push_back(static_cast<std::uint8_t>(size & 0xFFu));
     payload.push_back(static_cast<std::uint8_t>(size >> 8));
     payload.push_back(static_cast<std::uint8_t>(conditions & 0xFFu));
     payload.push_back(static_cast<std::uint8_t>(conditions >> 8));
     payload.insert(payload.end(), actions.begin(), actions.end());
   }
-  payload.push_back(0);
-  payload.push_back(0);
+  if (!spec.zero_cond_size) {
+    payload.push_back(0);
+    payload.push_back(0);
+  }
   std::vector<std::uint8_t> tags;
   appendTag(tags, swf::TagCode::DefineButton2, payload);
   return tags;

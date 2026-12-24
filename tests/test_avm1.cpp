@@ -353,6 +353,109 @@ void testFunctionBodyUsesDefiningConstantPool() {
   }
 }
 
+void testClipHandlerRegistersFollowRoleOrder() {
+  // A handler defined with PreloadThis/PreloadArguments preloads this, _root and
+  // _parent into registers 1..3; one that suppresses `this` starts at _parent.
+  // The inner clip tags every candidate object so the body can report which one
+  // each register actually holds.
+  const auto member_trace = [](std::uint8_t slot) {
+    std::vector<std::uint8_t> body;
+    appendTags(body, actionWithPayload(0x96, {0x04, slot}));  // Push register
+    appendTags(body, actionPushStrings({"marker"}));
+    appendTags(body, actionSimple(0x4E));  // GetMember
+    appendTags(body, actionSimple(0x26));  // Trace
+    return body;
+  };
+
+  std::vector<std::uint8_t> full_body;
+  for (std::uint8_t slot = 1; slot <= 3; ++slot) {
+    const auto piece = member_trace(slot);
+    full_body.insert(full_body.end(), piece.begin(), piece.end());
+  }
+
+  std::vector<std::uint8_t> parent_body;
+  appendTags(parent_body, actionWithPayload(0x96, {0x04, 0x01}));
+  appendTags(parent_body, actionPushStrings({"marker"}));
+  appendTags(parent_body, actionSimple(0x4E));
+  appendTags(parent_body, actionSimple(0x26));
+
+  const auto build_script = [](std::uint16_t flags, std::uint8_t registers,
+                               const std::vector<std::uint8_t>& body) {
+    std::vector<std::uint8_t> script;
+    for (const auto& [path, value] : std::vector<std::pair<std::string, std::string>>{
+             {"this", "inner"}, {"_parent", "outer"}, {"_root", "root"}}) {
+      appendTags(script, actionPushStrings({path}));
+      appendTags(script, actionSimple(0x1C));  // GetVariable
+      appendTags(script, actionPushStrings({"marker", value}));
+      appendTags(script, actionSimple(0x4F));  // SetMember
+    }
+    appendTags(script, actionDefineFunction2("probe", {}, registers, flags, body));
+    appendTags(script, actionSimple(0x17));  // Pop the function value
+    appendTags(script, actionPushInts({0}));
+    appendTags(script, actionPushStrings({"probe"}));
+    appendTags(script, actionSimple(0x3D));  // CallFunction
+    appendTags(script, actionSimple(0x17));  // Pop the result
+    auto tags = tagDoAction(script);
+    appendTags(tags, tagShowFrame());
+    return tags;
+  };
+
+  const auto build_movie = [&](std::uint16_t flags, std::uint8_t registers,
+                               const std::vector<std::uint8_t>& body) {
+    auto tags = tagDefineSprite(10, 1, build_script(flags, registers, body));
+    PlaceSpec place_inner{};
+    place_inner.depth = 1;
+    place_inner.character_id = 10;
+    auto outer_tags = tagPlaceObject2(place_inner);
+    appendTags(outer_tags, tagShowFrame());
+    appendTags(tags, tagDefineSprite(11, 1, outer_tags));
+    PlaceSpec place_outer{};
+    place_outer.depth = 1;
+    place_outer.character_id = 11;
+    appendTags(tags, tagPlaceObject2(place_outer));
+    appendTags(tags, tagShowFrame());
+    return buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  };
+
+  {
+    // PreloadThis | SuppressSuper | SuppressArguments | PreloadArguments |
+    // SuppressThis: this -> 1, _root -> 2, _parent -> 3.
+    Fixture fixture{build_movie(0x00E9, 4, full_body)};
+    CHECK(fixture.ok());
+    if (fixture.ok()) {
+      reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+      runtime.startPlayback();
+      fixture.stage->advanceFrame();
+      checkNoWarnings(runtime, __LINE__);
+      const auto& log = runtime.traceLog();
+      CHECK(log.size() >= 3);
+      if (log.size() >= 3) {
+        CHECK(log[0] == "inner");
+        CHECK(log[1] == "root");
+        CHECK(log[2] == "outer");
+      }
+    }
+  }
+  {
+    // PreloadParent | SuppressSuper | SuppressArguments | SuppressThis: the
+    // suppressed `this` frees register 1 for _parent.
+    Fixture fixture{build_movie(0x00AA, 2, parent_body)};
+    CHECK(fixture.ok());
+    if (fixture.ok()) {
+      reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+      runtime.startPlayback();
+      fixture.stage->advanceFrame();
+      fixture.stage->advanceFrame();
+      checkNoWarnings(runtime, __LINE__);
+      const auto& log = runtime.traceLog();
+      CHECK(!log.empty());
+      if (!log.empty()) {
+        CHECK(log[0] == "outer");
+      }
+    }
+  }
+}
+
 void testInterpreterMembersAndArrays() {
   // obj = {}; obj.n = 4; arr = [obj.n, 1]
   std::vector<std::uint8_t> actions;
@@ -414,6 +517,7 @@ void testRuntimeStopsTimeline() {
   reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
   runtime.installHooks();
   fixture.stage->root().rebuild();
+  fixture.stage->root().play();
   CHECK(fixture.stage->root().isPlaying());
   runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
   checkNoWarnings(runtime, __LINE__);
@@ -623,10 +727,10 @@ void testRuntimeInterval() {
   std::vector<std::uint8_t> actions;
   appendTags(actions, actionDefineFunction("tick", {}, callback_body));
   appendTags(actions, actionSimple(0x17));  // Pop the defined function
-  // CallFunction: callback, interval, numArgs, name.
+  // Arguments go on the stack last-to-first: interval, then the callback.
+  appendTags(actions, actionPushInts({100}));
   appendTags(actions, actionPushStrings({"tick"}));
   appendTags(actions, actionSimple(0x1C));  // GetVariable
-  appendTags(actions, actionPushInts({100}));
   appendTags(actions, actionPushInts({2}));
   appendTags(actions, actionPushStrings({"setInterval"}));
   appendTags(actions, actionSimple(0x3D));  // CallFunction
@@ -719,6 +823,7 @@ int main() {
   testInterpreterFunction();
   testInterpreterFunction2Registers();
   testFunctionBodyUsesDefiningConstantPool();
+  testClipHandlerRegistersFollowRoleOrder();
   testInterpreterMembersAndArrays();
   testRuntimeStopsTimeline();
   testRuntimeClipProperties();

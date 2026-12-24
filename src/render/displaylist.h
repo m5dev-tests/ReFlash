@@ -112,10 +112,16 @@ ColorTransform concatColorTransforms(const ColorTransform& parent,
 ///
 /// Transforms and colour transforms are *local*; rendering concatenates them
 /// from the root. Depth is 1-based in SWF terms; children are kept sorted by it.
+class DisplayObject;
+
+/// True while `object` is alive. Frame scripts can destroy clips while the
+/// engine is still walking them, so post-script code checks before dereferencing.
+bool isDisplayObjectAlive(const DisplayObject* object);
+
 class DisplayObject {
  public:
   explicit DisplayObject(CharacterId character_id = 0);
-  virtual ~DisplayObject() = default;
+  virtual ~DisplayObject();
 
   DisplayObject(const DisplayObject&) = delete;
   DisplayObject& operator=(const DisplayObject&) = delete;
@@ -175,6 +181,12 @@ class DisplayObject {
   /// Advances this object's own timeline by one frame (containers only).
   virtual void advanceFrame() {}
 
+  /// Notified when a child leaves the display list, before it is destroyed, so
+  /// script objects can drop the references they hold to it.
+  using DetachHook = std::function<void(DisplayObject&)>;
+  void setDetachHook(const DetachHook* hook) noexcept { detach_hook_ = hook; }
+  const DetachHook* detachHook() const noexcept { return detach_hook_; }
+
   /// False while the object was placed during the current tick; such children
   /// are skipped once so they display their own frame 1 for a full frame.
   bool isFresh() const noexcept { return fresh_; }
@@ -194,6 +206,7 @@ class DisplayObject {
   std::uint16_t clip_depth_{0};
   bool fresh_{false};
   DisplayObject* parent_{nullptr};
+  const DetachHook* detach_hook_{nullptr};
   const CharacterDictionary* dictionary_{nullptr};
   std::vector<swf::Filter> filters_;
   std::uint32_t filter_version_{0};
@@ -686,6 +699,10 @@ class Stage {
   int movieHeight() const noexcept { return movie_height_; }
 
   void setPlaceHook(PlaceHook hook) { place_hook_ = std::move(hook); }
+
+  /// Notified when an object leaves the display list, before it is destroyed.
+  void setDetachHook(DisplayObject::DetachHook hook) { detach_hook_ = std::move(hook); }
+  const DisplayObject::DetachHook* detachHookRef() const noexcept { return &detach_hook_; }
   /// Hook currently installed (clips copy the pointer when they are created).
   const PlaceHook* placeHookRef() const noexcept { return &place_hook_; }
 
@@ -714,6 +731,7 @@ class Stage {
   float scale_{1.0f};
   TextureCache textures_;
   PlaceHook place_hook_;
+  DisplayObject::DetachHook detach_hook_;
   ScratchArena scratch_;
   std::size_t filtered_objects_{0};
 };

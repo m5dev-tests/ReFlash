@@ -98,8 +98,8 @@ void tracePath(std::vector<std::uint8_t>& actions, const std::string& base,
 /// argument count, so they are pushed in that order after the arguments.
 void callMethod(std::vector<std::uint8_t>& actions, const PushObject& object,
                 const std::string& name, const std::vector<std::vector<std::uint8_t>>& args) {
-  for (const auto& arg : args) {
-    appendTags(actions, arg);
+  for (auto it = args.rbegin(); it != args.rend(); ++it) {
+    appendTags(actions, *it);
   }
   pushInt(actions, static_cast<std::int32_t>(args.size()));
   object(actions);
@@ -109,8 +109,8 @@ void callMethod(std::vector<std::uint8_t>& actions, const PushObject& object,
 
 void callFunction(std::vector<std::uint8_t>& actions, const std::string& name,
                   const std::vector<std::vector<std::uint8_t>>& args) {
-  for (const auto& arg : args) {
-    appendTags(actions, arg);
+  for (auto it = args.rbegin(); it != args.rend(); ++it) {
+    appendTags(actions, *it);
   }
   pushInt(actions, static_cast<std::int32_t>(args.size()));
   pushString(actions, name);

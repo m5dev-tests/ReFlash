@@ -399,8 +399,9 @@ class Machine {
 
   /// Pops `count` arguments into `args` (in call order).
   bool popArgs(std::size_t count, std::vector<Atom>& args) {
+    // Arguments are pushed last-to-first, so the first pop is the first argument.
     args.assign(count, Atom::undefined());
-    for (std::size_t i = count; i-- > 0;) {
+    for (std::size_t i = 0; i < count; ++i) {
       if (!pop(args[i])) {
         return false;
       }
@@ -526,7 +527,9 @@ enum : std::uint16_t {
   kPreloadThis = 0x0001,
   kPreloadParent = 0x0002,
   kPreloadRoot = 0x0004,
+  kSuppressSuper = 0x0008,
   kPreloadSuper = 0x0010,
+  kSuppressArguments = 0x0020,
   kPreloadArguments = 0x0040,
   kSuppressThis = 0x0080,
   kPreloadGlobal = 0x0100,
@@ -549,35 +552,34 @@ void bindParameters(Runtime& runtime, const FunctionObject::Spec& spec,
   if ((spec.flags & kSuppressThis) != 0) {
     frame.this_value = Atom::undefined();
   }
-  // Preloaded values take consecutive registers from 1, in flag order, so the
-  // body's register operands line up with whatever the compiler asked for.
+  // Registers are numbered this, _root, _parent, _super, _arguments, _global,
+  // skipping values the compiler suppressed: handlers that suppress `this`
+  // read `_parent` from register 1. Flash 5-era compilers also emit
+  // PreloadArguments when the body wants `_root`, so that bit allocates the
+  // root slot too.
   std::uint8_t slot = 1;
   const auto preload_next = [&](Atom value) {
     preload(slot, value);
     ++slot;
   };
-  if ((spec.flags & kPreloadThis) != 0) {
+  const auto flagged = [&spec](std::uint16_t bit) { return (spec.flags & bit) != 0; };
+  if (flagged(kPreloadThis) || !flagged(kSuppressThis)) {
     preload_next(this_value);
   }
-  if ((spec.flags & kPreloadParent) != 0) {
-    preload_next(runtime.getVariable("_parent", scope, this_value));
-  }
-  if ((spec.flags & kPreloadRoot) != 0) {
+  if (flagged(kPreloadRoot) || flagged(kPreloadArguments)) {
     preload_next(runtime.getVariable("_root", scope, frame.this_value));
   }
-  if ((spec.flags & kPreloadSuper) != 0) {
+  if (flagged(kPreloadParent) || flagged(kSuppressThis)) {
+    preload_next(runtime.getVariable("_parent", scope, this_value));
+  }
+  if (flagged(kPreloadSuper)) {
     preload_next(Atom::undefined());
   }
-  if ((spec.flags & kPreloadArguments) != 0) {
+  if (flagged(kPreloadArguments)) {
     preload_next(makeArray(std::vector<Atom>{args.begin(), args.end()}));
   }
-  if ((spec.flags & kPreloadGlobal) != 0) {
+  if (flagged(kPreloadGlobal)) {
     preload_next(runtime.getVariable("_global", scope, frame.this_value));
-  }
-  // With `this` suppressed the compiler keeps `_parent` in the next register
-  // even without the PreloadParent flag.
-  if ((spec.flags & kSuppressThis) != 0 && (spec.flags & kPreloadParent) == 0) {
-    preload_next(runtime.getVariable("_parent", scope, this_value));
   }
 
   Atom locals = makeObject();
@@ -1485,10 +1487,11 @@ Result Machine::runLoop(std::size_t stop_depth) {
         if (!reader.u8(index)) {
           return fail("StoreRegister: truncated register");
         }
-        Atom value;
-        if (!pop(value)) {
+        // The value stays on the stack; compilers follow StoreRegister with Pop.
+        if (stack_.empty()) {
           return fail("StoreRegister: stack underflow");
         }
+        const Atom value = stack_.back();
         if (index < current.registers.size()) {
           current.registers[index] = value;
           if (index >= current.register_count) {

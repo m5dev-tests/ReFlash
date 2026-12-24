@@ -335,6 +335,8 @@ class Runtime : public FrameScriptSink {
  private:
   void buildGlobals();
   void bindClipActions(DisplayObject& object, const swf::PlaceObjectTag& place);
+  /// Drops every reference to a clip that is leaving the display list.
+  void forgetObject(DisplayObject& object);
   void fireClipEvent(DisplayObject& object, std::uint32_t event);
   /// Runs a `clip.onPress`-style handler property when the clip defines one.
   void fireClipHandler(DisplayObject& object, std::string_view handler);

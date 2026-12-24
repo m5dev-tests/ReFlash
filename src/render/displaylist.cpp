@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "render/sw/backend_sw.h"
@@ -258,7 +260,26 @@ const swf::DecodedBitmap* CharacterDictionary::findBitmapInfo(CharacterId id) co
 
 // --- DisplayObject ---------------------------------------------------------
 
-DisplayObject::DisplayObject(CharacterId character_id) : character_id_(character_id) {}
+namespace {
+
+std::unordered_set<const DisplayObject*>& liveObjects() {
+  static std::unordered_set<const DisplayObject*> live;
+  return live;
+}
+
+}  // namespace
+
+bool isDisplayObjectAlive(const DisplayObject* object) {
+  return object != nullptr && liveObjects().count(object) != 0;
+}
+
+DisplayObject::DisplayObject(CharacterId character_id) : character_id_(character_id) {
+  liveObjects().insert(this);
+}
+
+DisplayObject::~DisplayObject() {
+  liveObjects().erase(this);
+}
 
 // --- DisplayObjectContainer ------------------------------------------------
 
@@ -281,6 +302,9 @@ std::unique_ptr<DisplayObject> DisplayObjectContainer::removeChild(const Display
   }
   auto owned = std::move(*found);
   children_.erase(found);
+  if (detach_hook_ != nullptr && *detach_hook_) {
+    (*detach_hook_)(*owned);
+  }
   owned->parent_ = nullptr;
   return owned;
 }
@@ -290,6 +314,9 @@ std::unique_ptr<DisplayObject> DisplayObjectContainer::removeChildAtDepth(std::u
     if ((*it)->depth() == depth) {
       auto owned = std::move(*it);
       children_.erase(it);
+      if (detach_hook_ != nullptr && *detach_hook_) {
+        (*detach_hook_)(*owned);
+      }
       owned->parent_ = nullptr;
       return owned;
     }
@@ -338,6 +365,9 @@ std::uint16_t DisplayObject::filterCacheKey() const noexcept {
 
 void DisplayObjectContainer::removeAllChildren() {
   for (auto& child : children_) {
+    if (detach_hook_ != nullptr && *detach_hook_) {
+      (*detach_hook_)(*child);
+    }
     child->parent_ = nullptr;
   }
   children_.clear();
@@ -353,13 +383,32 @@ void DisplayObjectContainer::clearFreshFlags() {
 }
 
 void DisplayObjectContainer::advanceChildren() {
-  for (const auto& child : children_) {
-    if (child->isContainer()) {
-      if (child->isFresh()) {
-        child->clearFresh();
-        continue;
-      }
-      child->advanceFrame();
+  // A child's script can rebuild the display list (gotoAndPlay resets the
+  // timeline), so walk by index and re-find our place after every tick.
+  for (std::size_t i = 0; i < children_.size();) {
+    DisplayObject* child = children_[i].get();
+    if (!child->isContainer()) {
+      ++i;
+      continue;
+    }
+    if (child->isFresh()) {
+      child->clearFresh();
+      ++i;
+      continue;
+    }
+    child->advanceFrame();
+    // The tick may have destroyed `child`: compare the pointer only.
+    if (i < children_.size() && children_[i].get() == child) {
+      ++i;
+      continue;
+    }
+    const auto found =
+        std::find_if(children_.begin(), children_.end(),
+                     [child](const std::unique_ptr<DisplayObject>& candidate) {
+                       return candidate.get() == child;
+                     });
+    if (found != children_.end()) {
+      i = static_cast<std::size_t>(found - children_.begin()) + 1;
     }
   }
 }
@@ -433,6 +482,20 @@ std::optional<std::uint16_t> MovieClipObject::frameForLabel(std::string_view lab
       return frame;
     }
   }
+  // Authoring tools let labels be referenced with different casing than they
+  // were defined with (`stageIn` for `stagein`), and the movies rely on it.
+  const auto equals_ignoring_case = [](std::string_view left, std::string_view right) {
+    return left.size() == right.size() &&
+           std::equal(left.begin(), left.end(), right.begin(), [](char a, char b) {
+             return std::tolower(static_cast<unsigned char>(a)) ==
+                    std::tolower(static_cast<unsigned char>(b));
+           });
+  };
+  for (const auto& [name, frame] : *labels_) {
+    if (equals_ignoring_case(name, label)) {
+      return frame;
+    }
+  }
   return std::nullopt;
 }
 
@@ -483,6 +546,9 @@ void MovieClipObject::enterFrame(std::uint16_t frame) {
   const auto index = static_cast<std::size_t>(current_frame_ - 1);
   if (index < frames_->size()) {
     applyOps((*frames_)[index]);
+    if (!isDisplayObjectAlive(this)) {
+      return;
+    }
     // Frame scripts run after the frame's display list changes are applied.
     dispatchFrameActions();
   }
@@ -555,6 +621,9 @@ void MovieClipObject::advanceFrame() {
     // actions every tick.
     if (next != current_frame_) {
       enterFrame(next);
+      if (!isDisplayObjectAlive(this)) {
+        return;
+      }
     }
   }
   advanceChildren();
@@ -624,9 +693,14 @@ void MovieClipObject::replayTo(std::uint16_t target, bool play_after) {
   playing_ = true;
   enterFrame(1);
   for (std::uint16_t f = 1; f < target; ++f) {
+    // Frames replayed only to reach the target still run their scripts, but a
+    // stop() among them must not abort the goto; the target frame decides.
+    playing_ = true;
     advanceFrame();
   }
-  playing_ = play_after;
+  if (playing_) {
+    playing_ = play_after;
+  }
   // Objects created while seeking are on screen already; the next tick moves them.
   clearFreshFlags();
 }
@@ -969,9 +1043,9 @@ std::unique_ptr<DisplayObject> MovieClipObject::createObject(
   if (const auto* sprite = dictionary_->findSprite(character_id)) {
     auto clip = std::make_unique<MovieClipObject>(character_id, *dictionary_, *sprite);
     clip->hook_ = hook_;
+    clip->detach_hook_ = detach_hook_;
+    // Frame 1 runs once the clip is attached: its scripts read `_parent`.
     created = std::move(clip);
-    // A placed sprite immediately shows its own frame 1.
-    static_cast<MovieClipObject&>(*created).enterFrame(1);
   } else if (const auto* shape = dictionary_->findShape(character_id)) {
     created = std::make_unique<ShapeObject>(character_id, shape);
   } else if (const auto* bitmap = dictionary_->findBitmap(character_id)) {
@@ -990,9 +1064,6 @@ std::unique_ptr<DisplayObject> MovieClipObject::createObject(
   created->setDepth(place.depth);
   created->setDictionary(dictionary_);
   applyPlaceFields(*created, place);
-  if (hook_ != nullptr && *hook_) {
-    (*hook_)(*created, place);
-  }
   return created;
 }
 
@@ -1018,7 +1089,18 @@ void MovieClipObject::applyPlace(const swf::PlaceObjectTag& place) {
       return;
     }
     created->markFresh();
-    addChild(std::move(created));
+    DisplayObject* attached = addChild(std::move(created));
+    // Hooks and frame 1 run once the clip is on the display list: both resolve
+    // `_parent` and `_root` through it.
+    if (hook_ != nullptr && *hook_) {
+      (*hook_)(*attached, place);
+      if (!isDisplayObjectAlive(attached)) {
+        return;
+      }
+    }
+    if (attached->isMovieClip()) {
+      static_cast<MovieClipObject*>(attached)->enterFrame(1);
+    }
     return;
   }
 
@@ -1362,6 +1444,7 @@ Stage::Stage(const MovieDefinition& movie)
       movie_height_(std::max(1, static_cast<int>(std::lround(movie.frame_size.heightPx())))),
       background_(movie.background) {
   root_.setPlaceHook(&place_hook_);
+  root_.setDetachHook(&detach_hook_);
   root_.enterFrame(1);
   // Frame 1 is the initial state, not a tick: children start advancing at once.
   root_.clearFreshFlags();

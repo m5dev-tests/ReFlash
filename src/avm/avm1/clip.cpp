@@ -332,6 +332,10 @@ void Runtime::installHooks() {
     dispatchPlacement(object, place);
   });
   root_->setPlaceHook(stage_->placeHookRef());
+  // Timeline removals destroy clips that scripts may still hold, so drop those
+  // references before the object dies.
+  stage_->setDetachHook([this](DisplayObject& object) { forgetObject(object); });
+  root_->setDetachHook(stage_->detachHookRef());
   // Frame scripts run whenever the playhead enters a frame, including sprite
   // timelines (child clips inherit the sink through dispatchPlacement).
   root_->setFrameScriptHook(this);
@@ -914,7 +918,7 @@ constexpr std::uint16_t kCondOverUpToIdle = 0x0002;
 constexpr std::uint16_t kCondOverUpToOverDown = 0x0004;
 constexpr std::uint16_t kCondOverDownToOverUp = 0x0008;
 constexpr std::uint16_t kCondOverDownToOutDown = 0x0010;
-constexpr std::uint16_t kCondKeyPress = 0x0200;
+constexpr std::uint16_t kCondKeyPress = 0x0100;
 
 void collectButtons(DisplayObject& object, std::vector<ButtonObject*>& out) {
   if (object.isButton()) {
@@ -1177,7 +1181,13 @@ void Runtime::mouseUp() {
   }
   if (DisplayObject* pressed = pressed_clip_) {
     pressed_clip_ = nullptr;
-    const bool inside = interactiveClipAt(mouse_x_, mouse_y_) == pressed;
+    // Test the pressed clip itself: a frame change between press and release may
+    // have replaced its handlers, which would hide it from interactiveClipAt.
+    const Vec2 point{static_cast<float>(mouse_x_), static_cast<float>(mouse_y_)};
+    const bool inside =
+        findClip(*root_, Mat2D{}, point,
+                 [pressed](const DisplayObject& object) { return &object == pressed; }) !=
+        nullptr;
     fireClipEvent(*pressed, inside ? swf::ClipEventRelease : swf::ClipEventReleaseOutside);
     fireClipHandler(*pressed, inside ? "onRelease" : "onReleaseOutside");
   }
@@ -1767,6 +1777,10 @@ Atom Runtime::clipMethod(DisplayObject& clip, std::string_view name) {
 void Runtime::onFrameActions(MovieClipObject& clip, const swf::TimelineFrame& frame) {
   playFrameSounds(clip, frame);
   runFrameActions(clip, frame);
+  // The frame's own script may have rebuilt the timeline and destroyed `clip`.
+  if (!isDisplayObjectAlive(&clip)) {
+    return;
+  }
   for (DisplayObject* listener : clip.frameListeners()) {
     if (listener != nullptr) {
       fireClipEvent(*listener, swf::ClipEventEnterFrame);
@@ -1774,6 +1788,9 @@ void Runtime::onFrameActions(MovieClipObject& clip, const swf::TimelineFrame& fr
   }
   // A handler assigned from script (`clip.onEnterFrame = function () {...}`)
   // ticks once per frame, after the timeline's own actions.
+  if (!isDisplayObjectAlive(&clip)) {
+    return;
+  }
   const Atom clip_atom = clipValue(clip);
   const Atom handler = getMember(clip_atom, "onEnterFrame");
   if (isFunction(handler)) {
@@ -1995,6 +2012,44 @@ void Runtime::removeMovieClip(DisplayObject& clip) {
     clip_objects_.erase(removed.get());
     clip_actions_.erase(removed.get());
   }
+}
+
+void Runtime::forgetObject(DisplayObject& object) {
+  // The display list destroys a subtree with its root, so walk it all.
+  if (object.isContainer()) {
+    for (const auto& child : static_cast<DisplayObjectContainer&>(object).children()) {
+      forgetObject(*child);
+    }
+  }
+  const auto found = clip_objects_.find(&object);
+  if (found != clip_objects_.end()) {
+    if (found->second != nullptr) {
+      found->second->setTarget(nullptr);
+    }
+    clip_objects_.erase(found);
+  }
+  clip_actions_.erase(&object);
+  clip_movies_.erase(&object);
+  init_ran_.erase(&object);
+  if (auto* owner = dynamic_cast<MovieClipObject*>(object.parent())) {
+    owner->removeFrameListener(&object);
+  }
+  if (pressed_clip_ == &object) {
+    pressed_clip_ = nullptr;
+  }
+  if (hovered_clip_ == &object) {
+    hovered_clip_ = nullptr;
+  }
+  if (pressed_button_ == &object) {
+    pressed_button_ = nullptr;
+  }
+  if (hovered_button_ == &object) {
+    hovered_button_ = nullptr;
+  }
+  if (focused_edit_ == &object) {
+    focused_edit_ = nullptr;
+  }
+  std::erase(target_stack_, &object);
 }
 
 // --- audio ------------------------------------------------------------------

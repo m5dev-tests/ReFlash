@@ -256,13 +256,26 @@ std::optional<ButtonDefinition> parseDefineButton2(std::span<const std::uint8_t>
   }
 
   if (*action_offset > 0) {
-    // The offset is measured from the end of the ActionOffset field.
-    const std::size_t actions_start = 5 + static_cast<std::size_t>(*action_offset);
+    // ActionOffset counts from the start of the ActionOffset field itself, not
+    // from the end of it.
+    const std::size_t actions_start = 3 + static_cast<std::size_t>(*action_offset);
     if (actions_start > payload.size()) {
       fail(diagnostic, "DefineButton2: action offset past the tag", reader.position());
       return std::nullopt;
     }
     ByteReader action_reader{payload.subspan(actions_start)};
+    const auto read_condition = [&action_reader](ButtonCondAction& condition) {
+      const auto conditions = action_reader.u16();
+      if (!conditions) {
+        return false;
+      }
+      condition.conditions = *conditions;
+      // The key code shares the condition word (bits 9..15) in SWF 6 and later.
+      if ((*conditions & ButtonKeyPress) != 0) {
+        condition.key_code = static_cast<std::uint16_t>((*conditions >> 9) & 0x7Fu);
+      }
+      return true;
+    };
     for (;;) {
       const auto size = action_reader.u16();
       if (!size) {
@@ -270,18 +283,23 @@ std::optional<ButtonDefinition> parseDefineButton2(std::span<const std::uint8_t>
         return std::nullopt;
       }
       if (*size == 0) {
+        // A zero size normally ends the list, but some producers write it for
+        // the final record and let its actions run to the end of the tag.
+        if (action_reader.remaining() < 2) {
+          break;
+        }
+        ButtonCondAction condition;
+        if (!read_condition(condition)) {
+          break;
+        }
+        condition.actions = decodeActionBlock(action_reader.rest());
+        button.conditions.push_back(std::move(condition));
         break;
       }
-      const auto conditions = action_reader.u16();
-      if (!conditions) {
+      ButtonCondAction condition;
+      if (!read_condition(condition)) {
         fail(diagnostic, "DefineButton2: truncated condition flags", reader.position());
         return std::nullopt;
-      }
-      ButtonCondAction condition;
-      condition.conditions = *conditions;
-      // The key code shares the condition word (bits 9..15) in SWF 6 and later.
-      if ((*conditions & ButtonKeyPress) != 0) {
-        condition.key_code = static_cast<std::uint16_t>((*conditions >> 9) & 0x7Fu);
       }
       // CondActionSize counts the size field and the condition word.
       const std::size_t action_bytes = *size > 4 ? static_cast<std::size_t>(*size) - 4 : 0;

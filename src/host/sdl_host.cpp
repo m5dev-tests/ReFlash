@@ -120,6 +120,8 @@ bool SdlHost::open(std::string* error) {
   stage_ = std::make_unique<Stage>(*movie_);
   runtime_ = std::make_unique<avm1::Runtime>(*movie_, *stage_);
   runtime_->setMovieIdentity(options_.movie.string());
+  // Relative loadMovie/loadVariables paths resolve against the movie's folder.
+  runtime_->setMovieBase(options_.movie.parent_path());
   runtime_->setAudioMixer(&mixer_);
   if (options_.trace) {
     runtime_->setTraceSink([](std::string_view line) {
@@ -135,6 +137,9 @@ bool SdlHost::open(std::string* error) {
   }
   // Resizing the window keeps aspect ratio, so smooth scaling beats blocky.
   SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+  // Deliver the click that focuses the window too; without a window manager the
+  // first click on an unfocused window is otherwise swallowed by SDL.
+  SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
   if (SDL_Init(SDL_INIT_VIDEO) != 0) {
     return fail(std::string{"SDL_Init failed: "} + SDL_GetError());
   }
