@@ -565,6 +565,53 @@ void testHoshiAssets() {
   CHECK(decoded.sound.frames() > 50000);
   CHECK(decoded.sound.durationSeconds() > 1.0f);
   CHECK(peakOf(decoded.sound.samples) > 0.05f);
+
+  // stg_1's se_block is the effect every piece press plays: it must decode to
+  // full-scale stereo without clipping and with both channels carrying signal.
+  const std::filesystem::path stage_path{"/tmp/hoshi1/stg_1.swf"};
+  if (!std::filesystem::exists(stage_path)) {
+    std::printf("  (skipping hoshi1 stage check: %s not present)\n", stage_path.c_str());
+    return;
+  }
+  std::ifstream stage_in{stage_path, std::ios::binary};
+  std::vector<std::uint8_t> stage_bytes{std::istreambuf_iterator<char>(stage_in),
+                                        std::istreambuf_iterator<char>()};
+  Fixture stage_fixture{stage_bytes, false};
+  CHECK(stage_fixture.ok());
+  if (!stage_fixture.ok()) {
+    return;
+  }
+  const auto* se_block = stage_fixture.movie->characters.findSound(2);
+  CHECK(se_block != nullptr);
+  if (se_block == nullptr) {
+    return;
+  }
+  const auto se_decoded = audio::decodeDefineSound(*se_block);
+  CHECK(se_decoded.ok());
+  CHECK(se_decoded.sound.frames() > 1000);
+  // MP3 decoders overshoot full scale on transients, so the decoded peak is
+  // only checked for audibility; the mixer is what keeps the device in range.
+  const float se_peak = peakOf(se_decoded.sound.samples);
+  CHECK(se_peak > 0.3f);
+  float left_peak = 0.0f;
+  float right_peak = 0.0f;
+  for (std::size_t i = 0; i + 1 < se_decoded.sound.samples.size(); i += audio::kChannels) {
+    left_peak = std::max(left_peak, std::fabs(se_decoded.sound.samples[i]));
+    right_peak = std::max(right_peak, std::fabs(se_decoded.sound.samples[i + 1]));
+  }
+  CHECK(left_peak > 0.3f);
+  CHECK(right_peak > 0.3f);
+
+  audio::AudioMixer mixer;
+  const auto se_channel =
+      mixer.start(std::make_shared<audio::Sound>(se_decoded.sound), audio::ChannelOptions{});
+  CHECK(se_channel != 0);
+  float mixed_peak = 0.0f;
+  for (int block = 0; block < 64; ++block) {
+    mixed_peak = std::max(mixed_peak, mixPeak(mixer, 1024));
+  }
+  CHECK(mixed_peak > 0.3f);
+  CHECK(mixed_peak <= 1.0f);
 }
 
 }  // namespace

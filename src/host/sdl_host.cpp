@@ -148,6 +148,10 @@ bool SdlHost::open(std::string* error) {
   if (SDL_Init(SDL_INIT_VIDEO) != 0) {
     return fail(std::string{"SDL_Init failed: "} + SDL_GetError());
   }
+  // Audio is optional: a machine without a sound card still renders frames.
+  if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+    std::fprintf(stderr, "audio unavailable: %s\n", SDL_GetError());
+  }
 
   scale_ = options_.scale > 0.0 ? options_.scale : 1.0;
   stage_->setPixelScale(static_cast<float>(scale_));
@@ -194,8 +198,13 @@ bool SdlHost::open(std::string* error) {
     if (!wav_->open(options_.record_wav->string())) {
       return fail("cannot write '" + options_.record_wav->string() + "'");
     }
-  } else if (!openAudio(nullptr)) {
-    audio_failed_ = true;
+  } else {
+    std::string audio_error;
+    if (!openAudio(&audio_error)) {
+      audio_failed_ = true;
+      // Silent playback is otherwise impossible to diagnose from the page.
+      std::fprintf(stderr, "audio disabled: %s\n", audio_error.c_str());
+    }
   }
 
   if (options_.dump_frames.has_value()) {
