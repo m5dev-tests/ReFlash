@@ -221,7 +221,10 @@ class Runtime : public FrameScriptSink {
 
   /// loadMovie: replaces `clip`'s timeline with the movie at `url`. Frame 1 of
   /// the loaded movie is entered (its scripts run) before this returns.
-  bool loadMovieInto(DisplayObject& clip, std::string_view url);
+  /// `new_root` marks a level load, whose movie keeps `_root` to itself; a movie
+  /// loaded into an ordinary clip shares level 0's `_root` unless the container
+  /// sets `lockroot`.
+  bool loadMovieInto(DisplayObject& clip, std::string_view url, bool new_root = false);
 
   /// loadMovieNum: level 0 targets the main timeline, higher levels get a
   /// `_levelN` clip above everything else.
@@ -260,14 +263,21 @@ class Runtime : public FrameScriptSink {
   const MovieDefinition* movieForClip(const DisplayObject* clip) const;
 
   /// attachMovie: instantiates the exported symbol `export_name` below
-  /// `parent`, shows its frame 1 and runs its scripts.
+  /// `parent`. The new clip enters frame 1 on the next tick, so the attaching
+  /// script can seed its variables first (hoshi1 sets ix/iy after attaching).
   Atom attachMovie(DisplayObject& parent, std::string_view export_name,
                    std::string instance_name, std::int32_t depth);
   /// createEmptyMovieClip: a script-owned clip with an empty timeline.
   Atom createEmptyMovieClip(DisplayObject& parent, std::string name, std::int32_t depth);
+  /// duplicateMovieClip: copies `source`'s character, transform and colour into
+  /// a new clip called `name` at `depth` under the same parent. Like
+  /// attachMovie the copy enters frame 1 on the next tick.
+  Atom duplicateMovieClip(DisplayObject& source, std::string name, std::int32_t depth);
+  /// getNextHighestDepth: one past the highest depth in use under `clip`.
+  std::int32_t getNextHighestDepth(const DisplayObject& clip) const;
   /// swapDepths: moves `clip` to `depth`, swapping with whatever clip already
-  /// occupies it. Depth is kept as int32 (script depths run to 1048575), so a
-  /// large depth no longer wraps through 16 bits.
+  /// occupies it. Depths are int32, so large script depths (hoshi1 builds
+  /// `_y * 1000 + _x`) neither wrap through 16 bits nor collapse on a clamp.
   void swapDepths(DisplayObject& clip, std::int32_t depth);
   /// removeMovieClip: detaches `clip` from its parent.
   void removeMovieClip(DisplayObject& clip);
@@ -424,7 +434,9 @@ class Runtime : public FrameScriptSink {
   std::unordered_map<const swf::TimelineFrame*, audio::AudioMixer::SoundPtr> stream_cache_;
   /// Clips that act as a movie root (loadMovie targets), so `_root` inside the
   /// loaded movie resolves to the clip instead of the main timeline.
-  std::unordered_map<const DisplayObject*, DisplayObject*> movie_roots_;
+  /// Clips hosting a movie loaded into them, mapped to whether that container
+  /// asked for `lockroot` (which keeps `_root` inside the loaded movie).
+  std::unordered_map<const DisplayObject*, bool> movie_roots_;
   /// Listeners registered through MovieClipLoader instances.
   std::unordered_map<const avm2::ScriptObject*, std::vector<Atom>> loader_listeners_;
   LoaderFn loader_;

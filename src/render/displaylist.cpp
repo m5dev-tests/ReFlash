@@ -594,6 +594,7 @@ void MovieClipObject::enterFrame(std::uint16_t frame) {
 }
 
 void MovieClipObject::enterFrameState(std::uint16_t frame) {
+  first_frame_pending_ = false;
   current_frame_ = std::max<std::uint16_t>(1, frame);
   loaded_frames_ = std::max(loaded_frames_, current_frame_);
   if (frames_ == nullptr) {
@@ -606,7 +607,8 @@ void MovieClipObject::enterFrameState(std::uint16_t frame) {
 }
 
 void MovieClipObject::dispatchFrameActions() {
-  if (frames_ == nullptr || frame_script_ == nullptr || current_frame_ == 0) {
+  if (frames_ == nullptr || frame_script_ == nullptr || current_frame_ == 0 ||
+      first_frame_pending_) {
     return;
   }
   const auto index = static_cast<std::size_t>(current_frame_ - 1);
@@ -660,6 +662,11 @@ void MovieClipObject::step(int delta) {
 }
 
 void MovieClipObject::advanceFrame() {
+  if (first_frame_pending_) {
+    // The deferred frame 1 runs now, after the creating script finished.
+    enterFrame(1);
+    return;
+  }
   if (!seeking_ && pending_seek_) {
     // A frame action's goto that was held back so a self-referencing frame
     // advances instead of recursing.
@@ -766,12 +773,46 @@ void MovieClipObject::seekTo(std::uint16_t frame, bool play_after) {
   seeking_ = false;
 }
 
+void MovieClipObject::dropDepthsNotPlacedBy(std::uint16_t target) {
+  if (frames_ == nullptr) {
+    return;
+  }
+  std::vector<std::int32_t> placed;
+  for (std::uint16_t f = 1; f <= target; ++f) {
+    const auto* frame = frameAt(f);
+    if (frame == nullptr) {
+      break;
+    }
+    for (const auto& op : frame->ops) {
+      if (op.kind == swf::ControlOpKind::Place) {
+        placed.push_back(op.place.depth);
+      }
+    }
+  }
+  std::vector<std::int32_t> doomed;
+  for (const auto& child : children()) {
+    if (child != nullptr &&
+        std::find(placed.begin(), placed.end(), child->depth()) == placed.end()) {
+      doomed.push_back(child->depth());
+    }
+  }
+  for (const std::int32_t depth : doomed) {
+    (void)removeChildAtDepth(depth);
+  }
+}
+
 void MovieClipObject::replayTo(std::uint16_t target, bool play_after) {
   const std::uint16_t from = current_frame_;
   if (from == 0 || target < from) {
     // Control tags are deltas from the previous frame, so the state at an
-    // earlier frame is only reachable by rebuilding from frame 1.
-    resetTimeline();
+    // earlier frame is only reachable by replaying from frame 1. Flash keeps
+    // the display list across a loop: a place record naming the same character
+    // at the same depth updates the existing instance, so its variables and
+    // handlers survive, and only depths the target timeline does not place are
+    // dropped.
+    dropDepthsNotPlacedBy(target);
+    current_frame_ = 0;
+    actions_frame_ = 0;
     for (std::uint16_t f = 1; f < target; ++f) {
       enterFrameState(f);
     }

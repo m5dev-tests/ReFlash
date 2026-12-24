@@ -616,8 +616,9 @@ void Runtime::fireClipHandler(DisplayObject& object, std::string_view handler) {
   }
   const Atom callback = getMember(target, handler);
   if (std::getenv("REFLASH_TRACE_INPUT") != nullptr) {
-    std::fprintf(stderr, "[handler] %s .%s function=%d\n", object.name().c_str(),
-                 std::string(handler).c_str(), isFunction(callback) ? 1 : 0);
+    std::fprintf(stderr, "[handler] %s id=%u .%s function=%d\n", object.name().c_str(),
+                 static_cast<unsigned>(object.characterId()), std::string(handler).c_str(),
+                 isFunction(callback) ? 1 : 0);
   }
   if (isFunction(callback)) {
     (void)callFunction(callback, target, {});
@@ -1124,6 +1125,79 @@ DisplayObject* findClip(const DisplayObject& object, const Mat2D& parent_world, 
   return nullptr;
 }
 
+/// World matrix of `object` (its own transform composed with every ancestor's).
+Mat2D worldOf(const DisplayObject& object) {
+  Mat2D world;
+  for (const DisplayObject* node = &object; node->parent() != nullptr; node = node->parent()) {
+    world = node->transform() * world;
+  }
+  return world;
+}
+
+/// Union of the drawn content's bounds in stage pixels; false when the clip
+/// draws nothing (an empty clip never hit-tests).
+bool contentBounds(const DisplayObject& object, const Mat2D& parent_world, float& x0, float& y0,
+                   float& x1, float& y1) {
+  if (!object.visible()) {
+    return false;
+  }
+  const Mat2D world = parent_world * object.transform();
+  bool any = false;
+  const auto add_box = [&](const swf::Rect& box) {
+    const float corners[4][2] = {{static_cast<float>(box.xmin), static_cast<float>(box.ymin)},
+                                 {static_cast<float>(box.xmax), static_cast<float>(box.ymin)},
+                                 {static_cast<float>(box.xmax), static_cast<float>(box.ymax)},
+                                 {static_cast<float>(box.xmin), static_cast<float>(box.ymax)}};
+    for (const auto& corner : corners) {
+      const Vec2 p = world.apply(
+          Vec2{corner[0] / swf::kTwipsPerPixel, corner[1] / swf::kTwipsPerPixel});
+      if (!any) {
+        x0 = x1 = p.x;
+        y0 = y1 = p.y;
+        any = true;
+      } else {
+        x0 = std::min(x0, p.x);
+        y0 = std::min(y0, p.y);
+        x1 = std::max(x1, p.x);
+        y1 = std::max(y1, p.y);
+      }
+    }
+  };
+  if (object.isShape()) {
+    const auto* dictionary = object.dictionary();
+    const auto* shape = dictionary != nullptr ? dictionary->findShape(object.characterId()) : nullptr;
+    const auto* morph =
+        dictionary != nullptr ? dictionary->findMorphShape(object.characterId()) : nullptr;
+    if (shape != nullptr) {
+      add_box(shape->bounds);
+    } else if (morph != nullptr) {
+      add_box(morph->bounds);
+    }
+  }
+  if (object.isContainer()) {
+    for (const auto& child : static_cast<const DisplayObjectContainer&>(object).children()) {
+      if (child != nullptr) {
+        float cx0 = 0.0f, cy0 = 0.0f, cx1 = 0.0f, cy1 = 0.0f;
+        if (contentBounds(*child, world, cx0, cy0, cx1, cy1)) {
+          if (!any) {
+            x0 = cx0;
+            y0 = cy0;
+            x1 = cx1;
+            y1 = cy1;
+            any = true;
+          } else {
+            x0 = std::min(x0, cx0);
+            y0 = std::min(y0, cy0);
+            x1 = std::max(x1, cx1);
+            y1 = std::max(y1, cy1);
+          }
+        }
+      }
+    }
+  }
+  return any;
+}
+
 }  // namespace
 
 Vec2 Runtime::pointInObjectSpace(const DisplayObject& object, double x, double y) const {
@@ -1451,16 +1525,20 @@ std::string Runtime::resolveUrl(std::string_view url) const {
 }
 
 DisplayObject* Runtime::rootFor(const DisplayObject* clip) const {
+  // Flash keeps `_root` pointing at level 0 even from inside a movie loaded into
+  // a clip; only a container with `lockroot` set keeps `_root` inside the movie.
+  // hoshi1 relies on this: stg_1.swf's star calls `_root.gotoAndStop("stageclear")`
+  // and that label lives on main.swf's timeline, not on the container clip.
   for (const DisplayObject* node = clip; node != nullptr; node = node->parent()) {
     const auto found = movie_roots_.find(node);
     if (found != movie_roots_.end()) {
-      return found->second;
+      return found->second ? const_cast<DisplayObject*>(node) : root_;
     }
   }
   return root_;
 }
 
-bool Runtime::loadMovieInto(DisplayObject& clip, std::string_view url) {
+bool Runtime::loadMovieInto(DisplayObject& clip, std::string_view url, bool new_root) {
   auto* target = dynamic_cast<MovieClipObject*>(&clip);
   if (target == nullptr) {
     warn("loadMovie: target is not a movie clip");
@@ -1504,9 +1582,10 @@ bool Runtime::loadMovieInto(DisplayObject& clip, std::string_view url) {
   loaded->identity = resolved;
   loaded->definition = std::move(*definition);
 
-  // The clip becomes a movie root before its scripts run, so `_root` inside the
-  // loaded movie already means "this clip".
-  movie_roots_[target] = target;
+  // Only a container that asks for it keeps `_root` inside the loaded movie;
+  // see rootFor.
+  movie_roots_[target] =
+      new_root || toBoolean(getMember(clipValue(*target), "lockroot"));
 
   // Movie-level DoInitAction blocks run once, before frame 1.
   for (const auto& actions : loaded->definition.init_actions) {
@@ -1543,7 +1622,7 @@ bool Runtime::loadMovieIntoLevel(std::string_view url, int level) {
     clip->markScriptCreated();
     target = root_->addChild(std::move(clip));
   }
-  return loadMovieInto(*target, url);
+  return loadMovieInto(*target, url, true);
 }
 
 void Runtime::unloadMovie(DisplayObject& clip) {
@@ -1827,11 +1906,32 @@ Atom Runtime::clipMethod(DisplayObject& clip, std::string_view name) {
       return Atom::undefined();
     });
   }
-  if (name == "duplicateMovieClip") {
-    return bind("duplicateMovieClip", [](Runtime& runtime, Atom, std::span<const Atom>) {
-      runtime.warn("duplicateMovieClip is not supported yet");
-      return Atom::undefined();
+  if (name == "getNextHighestDepth") {
+    return bind("getNextHighestDepth", [this, target](Runtime&, Atom, std::span<const Atom>) {
+      return Atom::makeInt(getNextHighestDepth(*target));
     });
+  }
+  if (name == "duplicateMovieClip") {
+    return bind("duplicateMovieClip",
+                [target](Runtime& runtime, Atom, std::span<const Atom> args) -> Atom {
+                  if (args.size() < 2) {
+                    return Atom::undefined();
+                  }
+                  const Atom copy =
+                      runtime.duplicateMovieClip(*target, toString(args[0]), args[1].toInt32());
+                  // duplicateMovieClip(name, depth, initObject): the init object
+                  // seeds the copy's variables before its frame 1 runs.
+                  auto* init = args.size() > 2 && args[2].isObject()
+                                  ? dynamic_cast<avm2::ScriptObject*>(args[2].asObject())
+                                  : nullptr;
+                  if (init != nullptr) {
+                    for (const StringId key : init->ownKeys()) {
+                      const std::string_view property = globalStrings().view(key);
+                      runtime.setMember(copy, property, runtime.getMember(args[2], property));
+                    }
+                  }
+                  return copy;
+                });
   }
   if (name == "removeMovieClip") {
     return bind("removeMovieClip", [target](Runtime& runtime, Atom, std::span<const Atom>) {
@@ -1883,23 +1983,66 @@ Atom Runtime::clipMethod(DisplayObject& clip, std::string_view name) {
     });
   }
   if (name == "hitTest") {
-    return bind("hitTest", [target](Runtime&, Atom, std::span<const Atom> args) {
-      if (args.size() < 2) {
+    // hitTest(x, y, [shapeFlag]) tests a stage point against the clip's drawn
+    // content; hitTest(target) tests two clips' bounding boxes against each
+    // other. Both work at any nesting level, using the clip's world transform.
+    return bind("hitTest", [target](Runtime& runtime, Atom,
+                                    std::span<const Atom> args) -> Atom {
+      if (args.empty()) {
         return Atom::boolean(false);
       }
-      const Vec2 point{static_cast<float>(toNumber(args[0])),
-                       static_cast<float>(toNumber(args[1]))};
-      if (const auto* button = dynamic_cast<const ButtonObject*>(target)) {
-        return Atom::boolean(button->hitTest(point));
+      if (args[0].isNumber()) {
+        if (args.size() < 2) {
+          return Atom::boolean(false);
+        }
+        const Vec2 point{static_cast<float>(toNumber(args[0])),
+                         static_cast<float>(toNumber(args[1]))};
+        const DisplayObject* parent = target->parent();
+        const Mat2D parent_world = parent != nullptr ? worldOf(*parent) : Mat2D{};
+        return Atom::boolean(hitTestContent(*target, parent_world, point));
       }
-      if (const auto* shape = dynamic_cast<const ShapeObject*>(target)) {
-        const swf::Rect& bounds = shape->shape()->bounds;
-        return Atom::boolean(point.x >= static_cast<float>(bounds.xmin) / swf::kTwipsPerPixel &&
-                             point.x <= static_cast<float>(bounds.xmax) / swf::kTwipsPerPixel &&
-                             point.y >= static_cast<float>(bounds.ymin) / swf::kTwipsPerPixel &&
-                             point.y <= static_cast<float>(bounds.ymax) / swf::kTwipsPerPixel);
+      const DisplayObject* other = runtime.resolveClip(args[0]);
+      if (other == nullptr) {
+        return Atom::boolean(false);
       }
-      return Atom::boolean(false);
+      float ax0 = 0.0f, ay0 = 0.0f, ax1 = 0.0f, ay1 = 0.0f;
+      float bx0 = 0.0f, by0 = 0.0f, bx1 = 0.0f, by1 = 0.0f;
+      const DisplayObject* target_parent = target->parent();
+      const DisplayObject* other_parent = other->parent();
+      const bool target_has_content =
+          contentBounds(*target, target_parent != nullptr ? worldOf(*target_parent) : Mat2D{}, ax0,
+                        ay0, ax1, ay1);
+      const bool other_has_content =
+          contentBounds(*other, other_parent != nullptr ? worldOf(*other_parent) : Mat2D{}, bx0, by0,
+                        bx1, by1);
+      if (!target_has_content || !other_has_content) {
+        return Atom::boolean(false);
+      }
+      return Atom::boolean(!(ax1 < bx0 || bx1 < ax0 || ay1 < by0 || by1 < ay0));
+    });
+  }
+  if (name == "localToGlobal" || name == "globalToLocal") {
+    const bool to_global = name == "localToGlobal";
+    return bind(std::string{name}, [target, to_global](Runtime& runtime, Atom,
+                                                       std::span<const Atom> args) -> Atom {
+      if (args.empty() || !args[0].isObject()) {
+        return Atom::undefined();
+      }
+      Vec2 point{static_cast<float>(toNumber(runtime.getMember(args[0], "x"))),
+                 static_cast<float>(toNumber(runtime.getMember(args[0], "y")))};
+      const Mat2D world = worldOf(*target);
+      if (to_global) {
+        point = world.apply(point);
+      } else {
+        const auto inverse = world.inverse();
+        if (!inverse) {
+          return args[0];
+        }
+        point = inverse->apply(point);
+      }
+      runtime.setMember(args[0], "x", Atom::makeDouble(point.x));
+      runtime.setMember(args[0], "y", Atom::makeDouble(point.y));
+      return args[0];
     });
   }
   if (name == "toString") {
@@ -2100,6 +2243,16 @@ void Runtime::stopInterval(std::uint32_t id) {
 
 // --- dynamic clips -----------------------------------------------------------
 
+namespace {
+
+/// Script-assigned depths are int32 in Flash; only negatives (timeline-style
+/// values) need clamping. hoshi1 orders its stage pieces with `_y * 1000 + _x`
+/// and parks attached blocks at 10000000, so a 16-bit or 1048575 cap would
+/// collapse distinct clips onto one depth.
+std::int32_t scriptDepth(std::int32_t depth) { return std::max<std::int32_t>(0, depth); }
+
+}  // namespace
+
 Atom Runtime::attachMovie(DisplayObject& parent, std::string_view export_name,
                           std::string instance_name, std::int32_t depth) {
   auto* container = dynamic_cast<DisplayObjectContainer*>(&parent);
@@ -2131,13 +2284,17 @@ Atom Runtime::attachMovie(DisplayObject& parent, std::string_view export_name,
 
   auto clip = std::make_unique<MovieClipObject>(character_id, *dictionary, *sprite);
   clip->setName(std::string{instance_name});
-  clip->setDepth(std::clamp<std::int32_t>(depth, 1, 16384));
+  clip->setDepth(scriptDepth(depth));
   clip->setPlaceHook(stage_->placeHookRef());
   clip->markScriptCreated();
+  clip->deferFirstFrame();
   DisplayObject* raw = container->addChild(std::move(clip));
   // Go through the same placement path as a timeline instance: it installs the
   // frame-script hook, so the attached clip's later frames, DoAction blocks and
-  // onEnterFrame handlers tick like any other clip.
+  // onEnterFrame handlers tick like any other clip. Frame 1 itself waits for
+  // the next tick: Flash runs it after the attaching script returns, and
+  // hoshi1's block_piece reads ix/iy that the caller sets once attachMovie
+  // has returned.
   swf::PlaceObjectTag place;
   place.depth = static_cast<std::uint16_t>(raw->depth());
   place.character_id = character_id;
@@ -2149,8 +2306,68 @@ Atom Runtime::attachMovie(DisplayObject& parent, std::string_view export_name,
       return Atom::undefined();
     }
   }
-  static_cast<MovieClipObject*>(raw)->enterFrame(1);
   return clipValue(*raw);
+}
+
+Atom Runtime::duplicateMovieClip(DisplayObject& source, std::string name, std::int32_t depth) {
+  DisplayObject* parent = source.parent();
+  if (parent == nullptr || !parent->isContainer()) {
+    return Atom::undefined();
+  }
+  const CharacterDictionary& dictionary =
+      source.dictionary() != nullptr ? *source.dictionary() : movie_->characters;
+  const swf::SpriteDefinition* sprite = dictionary.findSprite(source.characterId());
+  if (sprite == nullptr) {
+    warn("duplicateMovieClip: '" + source.name() + "' is not a movie clip");
+    return Atom::undefined();
+  }
+  auto clip = std::make_unique<MovieClipObject>(source.characterId(), dictionary, *sprite);
+  clip->setName(std::move(name));
+  clip->setDepth(scriptDepth(depth));
+  clip->setTransform(source.transform());
+  clip->setColorTransform(source.colorTransform());
+  clip->setVisible(source.visible());
+  clip->setRatio(source.ratio());
+  clip->setPlaceHook(stage_->placeHookRef());
+  clip->markScriptCreated();
+  clip->deferFirstFrame();
+  DisplayObject* raw = static_cast<DisplayObjectContainer*>(parent)->addChild(std::move(clip));
+  swf::PlaceObjectTag place;
+  place.depth = static_cast<std::uint16_t>(raw->depth());
+  place.character_id = source.characterId();
+  place.has_character = true;
+  const PlaceHook* hook = stage_->placeHookRef();
+  if (hook != nullptr && *hook) {
+    (*hook)(*raw, place);
+    if (!isDisplayObjectAlive(raw)) {
+      return Atom::undefined();
+    }
+  }
+  const Atom copy = clipValue(*raw);
+  // Flash seeds the copy with the source's variables (handlers included); its
+  // own frame 1 still runs afterwards, because the copy defers that frame.
+  const auto source_object = clip_objects_.find(&source);
+  if (source_object != clip_objects_.end() && source_object->second != nullptr) {
+    for (const StringId key : source_object->second->ownKeys()) {
+      const std::string_view property = globalStrings().view(key);
+      setMember(copy, property, getMember(clipValue(source), property));
+    }
+  }
+  return copy;
+}
+
+std::int32_t Runtime::getNextHighestDepth(const DisplayObject& clip) const {
+  const auto* container = dynamic_cast<const DisplayObjectContainer*>(&clip);
+  if (container == nullptr) {
+    return 0;
+  }
+  std::int32_t highest = 0;
+  for (const auto& child : container->children()) {
+    if (child != nullptr) {
+      highest = std::max(highest, child->depth());
+    }
+  }
+  return highest + 1;
 }
 
 Atom Runtime::createEmptyMovieClip(DisplayObject& parent, std::string name, std::int32_t depth) {
@@ -2162,7 +2379,7 @@ Atom Runtime::createEmptyMovieClip(DisplayObject& parent, std::string name, std:
       parent.dictionary() != nullptr ? parent.dictionary() : &movie_->characters;
   auto clip = std::make_unique<MovieClipObject>(*dictionary, &empty_frames_, 1, nullptr);
   clip->setName(std::move(name));
-  clip->setDepth(std::clamp<std::int32_t>(depth, 1, 16384));
+  clip->setDepth(scriptDepth(depth));
   clip->setFrameScriptHook(this);
   clip->setPlaceHook(stage_->placeHookRef());
   clip->markScriptCreated();
@@ -2175,9 +2392,7 @@ void Runtime::swapDepths(DisplayObject& clip, std::int32_t depth) {
     return;
   }
   auto* container = static_cast<DisplayObjectContainer*>(parent);
-  // Flash allows script depths 0..1048575; negative values belong to timeline
-  // placements, so clamp rather than wrap.
-  const std::int32_t target = std::clamp<std::int32_t>(depth, 0, 1048575);
+  const std::int32_t target = scriptDepth(depth);
   if (DisplayObject* occupant = container->childAtDepth(target);
       occupant != nullptr && occupant != &clip) {
     const std::int32_t previous = clip.depth();

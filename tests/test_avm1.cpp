@@ -724,14 +724,17 @@ void testAttachedClipTicksAndRunsLaterFrames() {
     return;
   }
   CHECK(clip->totalFrames() == 2);
-  // Frame 1 ran while the clip was attached.
-  CHECK(runtime.getVariable("count", {}, attached).toNumber() == 1.0);
+  // Frame 1 waits for the next tick, so the attaching script can seed the
+  // instance first (hoshi1 sets ix/iy right after attachMovie and block_piece's
+  // frame 1 reads them).
+  CHECK(runtime.getVariable("count", {}, attached).isUndefined());
   CHECK(clip->frameScriptHook() != nullptr);
 
   // A stopped attached clip still ticks; play() lets it reach frame 2, whose
   // actions only run because the frame-script hook was installed.
   fixture.stage->advanceFrame();
   CHECK(clip->currentFrame() == 1);
+  CHECK(runtime.getVariable("count", {}, attached).toNumber() == 1.0);
   clip->play();
   fixture.stage->advanceFrame();
   checkNoWarnings(runtime, __LINE__);
@@ -781,6 +784,9 @@ void testGetPropertyResolvesTargetPaths() {
   if (clip == nullptr) {
     return;
   }
+  fixture.stage->advanceFrame();  // deferred frame 1
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(clip->currentFrame() == 1);
   fixture.stage->advanceFrame();
   checkNoWarnings(runtime, __LINE__);
   CHECK(clip->currentFrame() == 2);
@@ -833,6 +839,7 @@ void testScriptGotoAndPlayFromCurrentFrame() {
     return;
   }
   CHECK(clip->totalFrames() == 3);
+  fixture.stage->advanceFrame();  // deferred frame 1
   fixture.stage->advanceFrame();
   checkNoWarnings(runtime, __LINE__);
   CHECK(runtime.traceLog().size() == 1);
@@ -1327,6 +1334,62 @@ void testSwapDepthsWidensBeyond16Bits() {
   CHECK(root.childAt(2) == lower);
 }
 
+void testDuplicateMovieClipCopiesVariablesAndDepth() {
+  // duplicateMovieClip(name, depth, initObject) must clone the source clip's
+  // variables, land on the requested depth and keep its own frame 1 for the
+  // next tick so the init object lands first.
+  std::vector<std::uint8_t> sprite_actions = actionPushStrings({"born"});
+  appendTags(sprite_actions, actionPushInts({1}));
+  appendTags(sprite_actions, actionSimple(0x1D));  // SetVariable
+  std::vector<std::uint8_t> sprite_tags = tagDoAction(sprite_actions);
+  appendTags(sprite_tags, tagShowFrame());
+
+  auto tags = tagDefineSprite(7, 1, sprite_tags);
+  appendTags(tags, tagExportAssets({{7, "sym"}}));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 100, 100}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  auto& root = fixture.stage->root();
+  root.rebuild();
+  runtime.runFrameActions(root, fixture.movie->frames[0]);
+
+  const auto source = runtime.attachMovie(root, "sym", "src", 3);
+  auto* source_clip = dynamic_cast<reflash::MovieClipObject*>(runtime.resolveClip(source));
+  CHECK(source_clip != nullptr);
+  if (source_clip == nullptr) {
+    return;
+  }
+  runtime.setMember(source, "hp", reflash::Atom::makeInt(5));
+
+  // getNextHighestDepth is one above the deepest child (depth 3 here).
+  CHECK(runtime.getNextHighestDepth(root) == 4);
+
+  const auto copy = runtime.duplicateMovieClip(*source_clip, "twin", 9);
+  checkNoWarnings(runtime, __LINE__);
+  auto* copy_clip = dynamic_cast<reflash::MovieClipObject*>(runtime.resolveClip(copy));
+  CHECK(copy_clip != nullptr);
+  if (copy_clip == nullptr) {
+    return;
+  }
+  CHECK(copy_clip->depth() == 9);
+  CHECK(copy_clip->name() == "twin");
+  CHECK(runtime.getVariable("hp", {}, copy).toNumber() == 5.0);
+  CHECK(root.childAtDepth(9) == copy_clip);
+  CHECK(runtime.getNextHighestDepth(root) == 10);
+
+  // The clone's own frame 1 waits for the next tick.
+  CHECK(runtime.getVariable("born", {}, copy).isUndefined());
+  fixture.stage->advanceFrame();
+  CHECK(runtime.getVariable("born", {}, copy).toNumber() == 1.0);
+}
+
 int main() {
   testDoActionParsing();
   testClipActionsParsing();
@@ -1348,6 +1411,7 @@ int main() {
   testAttachedClipTicksAndRunsLaterFrames();
   testScriptCreatedClipCanBeRemovedAtRootDepth();
   testSwapDepthsWidensBeyond16Bits();
+  testDuplicateMovieClipCopiesVariablesAndDepth();
   testSetVariablePutsValueOnTop();
   testRuntimeTargetResolution();
   testGetTimerCountsMovieTime();

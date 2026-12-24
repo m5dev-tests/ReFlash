@@ -131,8 +131,9 @@ std::vector<std::uint8_t> childMovie(std::uint16_t frames, const std::string& la
   std::vector<std::uint8_t> actions;
   pushString(actions, label);
   op(actions, 0x26);
-  // `_root` inside a loaded movie is the clip it was loaded into.
-  setMemberPath(actions, "_root", {root_var}, actionPushInts({7}));
+  // Frame 1 owns a variable of its own clip, so callers can read it back
+  // through the container they loaded the movie into.
+  setVariable(actions, root_var, actionPushInts({7}));
   appendTags(tags, tagDoAction(actions));
   appendTags(tags, tagShowFrame());
   for (std::uint16_t i = 1; i < frames; ++i) {
@@ -450,6 +451,63 @@ void testLoaderHookSuppliesBytes() {
   std::filesystem::remove_all(dir, error);
 }
 
+/// A one-frame movie whose frame 1 does `_root.<name> = 7`.
+std::vector<std::uint8_t> childMovieSettingRoot(const std::string& name) {
+  auto tags = tagDefineShapeRect(5, swf::Rect{0, 2000, 0, 2000}, kRed);
+  std::vector<std::uint8_t> actions;
+  setMemberPath(actions, "_root", {name}, actionPushInts({7}));
+  appendTags(tags, tagDoAction(actions));
+  appendTags(tags, tagShowFrame());
+  return buildMovie(swf::Rect{0, 4000, 0, 4000}, 24.0f, 1, tags);
+}
+
+/// `_root` inside a movie loaded into a clip is level 0, unless the container
+/// asked for `lockroot`. hoshi1 depends on it: stg_1.swf's star finishes the
+/// stage with `_root.gotoAndStop("stageclear")`, a label that only exists on
+/// main.swf's timeline.
+void testLoadedMovieRootScope() {
+  const auto dir = std::filesystem::temp_directory_path() / "reflash-lockroot";
+  std::error_code error;
+  std::filesystem::remove_all(dir, error);
+  std::filesystem::create_directories(dir);
+  writeFile(dir / "child.swf", childMovieSettingRoot("mark"));
+
+  const auto run = [&](bool lockroot, const std::vector<std::string>& expected) {
+    std::vector<std::uint8_t> script;
+    if (lockroot) {
+      setMemberPath(script, "_root", {"mc_stg", "lockroot"}, actionPushInts({1}));
+    }
+    callMethod(script, pathPusher("_root", {"mc_stg"}), "loadMovie",
+               {actionPushStrings({"child.swf"})});
+    tracePath(script, "_root", {"mark"});
+    tracePath(script, "_root", {"mc_stg", "mark"});
+
+    Harness harness{parentMovie(script), dir};
+    CHECK(harness.ok());
+    if (!harness.ok()) {
+      return;
+    }
+    harness.runtime->runFrameActions(harness.stage->root(), harness.movie->frames[0]);
+    CHECK(harness.runtime->warnings().empty());
+    for (const auto& warning : harness.runtime->warnings()) {
+      std::fprintf(stderr, "    %s\n", warning.c_str());
+    }
+    CHECK(harness.runtime->traceLog() == expected);
+    if (harness.runtime->traceLog() != expected) {
+      for (const auto& trace : harness.runtime->traceLog()) {
+        std::fprintf(stderr, "    trace: %s\n", trace.c_str());
+      }
+    }
+  };
+
+  // Without lockroot the loaded movie writes through to level 0.
+  run(false, {"7", "undefined"});
+  // With lockroot its `_root` stays on the container clip.
+  run(true, {"undefined", "7"});
+
+  std::filesystem::remove_all(dir, error);
+}
+
 }  // namespace
 
 int main() {
@@ -458,6 +516,7 @@ int main() {
   testLoadMovieNumAndUnload();
   testMissingMovieWarns();
   testLoaderHookSuppliesBytes();
+  testLoadedMovieRootScope();
 
   if (g_failures == 0) {
     std::printf("load_movie: all checks passed\n");

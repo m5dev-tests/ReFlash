@@ -750,6 +750,74 @@ void testSymbolClassScript() {
 
 }  // namespace
 
+// A looping timeline keeps the instances it still places (so their variables
+// survive the loop) and drops clips at depths the timeline never owns.
+void testLoopKeepsTimelineInstancesAndDropsAttachedOnes() {
+  auto tags = reflash::test::tagSetBackground({0, 0, 0});
+  reflash::test::appendTags(
+      tags, reflash::test::tagDefineShapeRect(5, swf::Rect{0, 2000, 0, 2000}, toSwfColor(kWhite)));
+
+  std::vector<std::uint8_t> sprite_tags;
+  PlaceSpec first;
+  first.depth = 1;
+  first.character_id = 5;
+  reflash::test::appendTags(sprite_tags, reflash::test::tagPlaceObject2(first));
+  reflash::test::appendTags(sprite_tags, reflash::test::tagShowFrame());
+
+  // Frame 2 adds a second block at depth 2; the loop back to frame 1 must drop
+  // it again, because frame 1 does not place that depth.
+  PlaceSpec second;
+  second.depth = 2;
+  second.character_id = 5;
+  reflash::test::appendTags(sprite_tags, reflash::test::tagPlaceObject2(second));
+  reflash::test::appendTags(sprite_tags, reflash::test::tagShowFrame());
+  reflash::test::appendTags(tags, reflash::test::tagDefineSprite(10, 2, sprite_tags));
+
+  PlaceSpec clip_place;
+  clip_place.depth = 1;
+  clip_place.character_id = 10;
+  reflash::test::appendTags(tags, reflash::test::tagPlaceObject2(clip_place));
+  for (int i = 0; i < 6; ++i) {
+    reflash::test::appendTags(tags, reflash::test::tagShowFrame());
+  }
+
+  const auto bytes = reflash::test::buildMovie(swf::Rect{0, 4000, 0, 2000}, 24.0f, 6, tags);
+  Loaded loaded;
+  if (!loadMovie(bytes, loaded)) {
+    return;
+  }
+  Stage stage(*loaded.movie);
+  auto* clip = static_cast<MovieClipObject*>(stage.root().childAt(0));
+  CHECK(clip != nullptr);
+  if (clip == nullptr) {
+    return;
+  }
+  DisplayObject* kept = clip->childAt(0);
+  CHECK(kept != nullptr);
+
+  // A script-created clip at a depth the timeline never places (what
+  // attachMovie makes) is what a loop wipes out.
+  const auto* shape = loaded.movie->characters.findShape(5);
+  CHECK(shape != nullptr);
+  if (shape == nullptr) {
+    return;
+  }
+  auto attached = std::make_unique<ShapeObject>(5, shape);
+  attached->setDepth(900);
+  attached->markScriptCreated();
+  CHECK(clip->addChild(std::move(attached)) != nullptr);
+  CHECK(clip->childCount() == 2);
+
+  stage.advanceFrame();  // sprite frame 2: the second block appears
+  CHECK(clip->currentFrame() == 2);
+  CHECK(clip->childCount() == 3);
+
+  stage.advanceFrame();  // sprite wraps to frame 1
+  CHECK(clip->currentFrame() == 1);
+  CHECK(clip->childAt(0) == kept);  // the timeline instance survived
+  CHECK(clip->childCount() == 1);   // frame 2's block and the attached clip are gone
+}
+
 int main() {
   std::printf("display list tests\n");
   testTagParsing();
@@ -759,6 +827,7 @@ int main() {
   testTransformAndColorComposition();
   testPixelScale();
   testSymbolClassScript();
+  testLoopKeepsTimelineInstancesAndDropsAttachedOnes();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);

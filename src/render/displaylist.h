@@ -550,6 +550,17 @@ class MovieClipObject final : public DisplayObjectContainer {
   /// scripts (used to rebuild the display list on the way to a goto target).
   void enterFrameState(std::uint16_t frame);
 
+  /// Removes the children whose depth the timeline does not place in frames
+  /// 1..target. A loop or backwards goto keeps everything the target timeline
+  /// still places, so timeline instances (and their variables) survive it while
+  /// attached clips at depths the timeline never owns disappear.
+  void dropDepthsNotPlacedBy(std::uint16_t target);
+
+  /// Holds frame 1 back until the clip's first advance. Script-created clips
+  /// (attachMovie, duplicateMovieClip) use this so the creating script can seed
+  /// the instance's variables before its frame-1 actions read them.
+  void deferFirstFrame() noexcept { first_frame_pending_ = true; }
+
   /// Hook inherited by every child sprite this clip creates.
   void setPlaceHook(const PlaceHook* hook) noexcept { hook_ = hook; }
   const PlaceHook* placeHook() const noexcept { return hook_; }
@@ -608,6 +619,8 @@ class MovieClipObject final : public DisplayObjectContainer {
   std::uint16_t total_frames_{1};
   std::uint16_t current_frame_{1};
   bool playing_{true};
+  /// Frame 1's actions wait for the first advance (see deferFirstFrame).
+  bool first_frame_pending_{false};
   /// Set while a seek replays the timeline; nested gotos from frame actions are
   /// queued instead of recursing (a frame that gotos its own frame would
   /// otherwise loop forever).

@@ -142,6 +142,51 @@
     setStatus('choose a .swf file to play');
   }
 
+  // Browsers create Emscripten's SDL2 AudioContext suspended when the movie
+  // starts before any user gesture (the page boots /hoshi1/main.swf on load),
+  // so nothing is audible until a real gesture resumes it. Emscripten keeps its
+  // context inside the SDL2 library object, which page code cannot reach, so
+  // every AudioContext the runtime constructs is tracked here instead.
+  var audioContexts = [];
+  (function trackAudioContexts() {
+    var Base = window.AudioContext || window.webkitAudioContext;
+    if (!Base) {
+      return;
+    }
+    function Tracked() {
+      var context = new (Function.prototype.bind.apply(Base, [null].concat([].slice.call(arguments))))();
+      audioContexts.push(context);
+      return context;
+    }
+    Tracked.prototype = Base.prototype;
+    window.AudioContext = Tracked;
+    if (window.webkitAudioContext) {
+      window.webkitAudioContext = Tracked;
+    }
+  })();
+
+  var audioUnlocked = false;
+
+  function unlockAudio() {
+    var contexts = audioContexts.slice();
+    if (typeof Module !== 'undefined' && Module.SDL2 && Module.SDL2.audioContext) {
+      contexts.push(Module.SDL2.audioContext);
+    }
+    contexts.forEach(function (context) {
+      if (context.state === 'suspended' && context.resume) {
+        context.resume().catch(function () { /* retried on the next gesture */ });
+        if (!audioUnlocked) {
+          audioUnlocked = true;
+          log('audio unlocked');
+        }
+      }
+    });
+  }
+
+  ['pointerdown', 'mousedown', 'touchstart', 'keydown'].forEach(function (type) {
+    document.addEventListener(type, unlockAudio, { passive: true, capture: true });
+  });
+
   // Called from C++ (src/host/sdl_host.cpp) every tenth frame.
   window.reflashProgress = function (framesAdvanced, currentFrame) {
     document.getElementById('progress').textContent =
