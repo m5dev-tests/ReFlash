@@ -770,12 +770,22 @@ ClipObject* Runtime::clipObject(DisplayObject& object) {
   return clip;
 }
 
-DisplayObject* Runtime::resolveClip(Atom value) {
+DisplayObject* Runtime::resolveClip(Atom value, DisplayObject* relative_to) {
   if (!value.isObject()) {
     return nullptr;
   }
+  if (value.asObject()->kind == GcKind::String) {
+    const auto id = static_cast<StringObject*>(value.asObject())->id;
+    return resolveTarget(globalStrings().view(id),
+                         relative_to != nullptr ? relative_to : currentTarget());
+  }
   auto* clip = dynamic_cast<ClipObject*>(value.asObject());
   return clip != nullptr ? clip->target() : nullptr;
+}
+
+std::size_t Runtime::clipBytes(const DisplayObject& target) const {
+  const auto found = clip_bytes_.find(&target);
+  return found != clip_bytes_.end() ? found->second : movie_bytes_;
 }
 
 DisplayObject* Runtime::childClip(DisplayObject& parent, std::string_view name) {
@@ -1520,12 +1530,10 @@ Atom Runtime::makeMovieClipLoader() {
         DisplayObject* target = args.empty() ? nullptr : runtime.resolveClip(args[0]);
         Atom progress = makeObject();
         if (auto* object = asScriptObject(progress)) {
-          const double frames = target != nullptr && target->isMovieClip()
-                                    ? static_cast<double>(
-                                          static_cast<MovieClipObject*>(target)->loadedFrames())
-                                    : 0.0;
-          object->setProperty(nullptr, internName("bytesLoaded"), Atom::makeDouble(frames));
-          object->setProperty(nullptr, internName("bytesTotal"), Atom::makeDouble(frames));
+          const auto bytes =
+              target != nullptr ? static_cast<double>(runtime.clipBytes(*target)) : 0.0;
+          object->setProperty(nullptr, internName("bytesLoaded"), Atom::makeDouble(bytes));
+          object->setProperty(nullptr, internName("bytesTotal"), Atom::makeDouble(bytes));
         }
         return progress;
       }));
@@ -1727,9 +1735,7 @@ Atom Runtime::clipMethod(DisplayObject& clip, std::string_view name) {
     return bind(std::string{name}, [this, target](Runtime&, Atom, std::span<const Atom>) {
       // Bytes, not frames: hoshi1 gates its stage transition on
       // getBytesLoaded() >= getBytesTotal(), so frame counts stall it.
-      const auto found = clip_bytes_.find(target);
-      const std::size_t bytes = found != clip_bytes_.end() ? found->second : movie_bytes_;
-      return Atom::makeInt(static_cast<std::int32_t>(bytes));
+      return Atom::makeInt(static_cast<std::int32_t>(clipBytes(*target)));
     });
   }
   if (name == "hitTest") {

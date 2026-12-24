@@ -503,6 +503,12 @@ bool MovieClipObject::gotoAndStop(std::uint16_t frame) {
   if (frame == 0 || frame > total_frames_) {
     return false;
   }
+  // Staying on the current frame only changes the play state: re-entering it
+  // would replay the timeline and recreate every child it placed.
+  if (frame == current_frame_) {
+    playing_ = false;
+    return true;
+  }
   seekTo(frame, false);
   return true;
 }
@@ -515,6 +521,10 @@ bool MovieClipObject::gotoAndStop(std::string_view label) {
 bool MovieClipObject::gotoAndPlay(std::uint16_t frame) {
   if (frame == 0 || frame > total_frames_) {
     return false;
+  }
+  if (frame == current_frame_) {
+    playing_ = true;
+    return true;
   }
   seekTo(frame, true);
   return true;
@@ -538,6 +548,15 @@ void MovieClipObject::prevFrame() {
 }
 
 void MovieClipObject::enterFrame(std::uint16_t frame) {
+  enterFrameState(frame);
+  if (!isDisplayObjectAlive(this)) {
+    return;
+  }
+  // Frame scripts run after the frame's display list changes are applied.
+  dispatchFrameActions();
+}
+
+void MovieClipObject::enterFrameState(std::uint16_t frame) {
   current_frame_ = std::max<std::uint16_t>(1, frame);
   loaded_frames_ = std::max(loaded_frames_, current_frame_);
   if (frames_ == nullptr) {
@@ -546,11 +565,6 @@ void MovieClipObject::enterFrame(std::uint16_t frame) {
   const auto index = static_cast<std::size_t>(current_frame_ - 1);
   if (index < frames_->size()) {
     applyOps((*frames_)[index]);
-    if (!isDisplayObjectAlive(this)) {
-      return;
-    }
-    // Frame scripts run after the frame's display list changes are applied.
-    dispatchFrameActions();
   }
 }
 
@@ -636,7 +650,12 @@ void MovieClipObject::advanceFrame() {
 }
 
 void MovieClipObject::rebuild() {
-  seekTo(current_frame_ == 0 ? std::uint16_t{1} : current_frame_, playing_);
+  const std::uint16_t frame = current_frame_ == 0 ? std::uint16_t{1} : current_frame_;
+  const bool play = playing_;
+  resetTimeline();
+  playing_ = play;
+  enterFrame(frame);
+  clearFreshFlags();
 }
 
 void MovieClipObject::adoptTimeline(const CharacterDictionary& dictionary,
@@ -695,16 +714,25 @@ void MovieClipObject::seekTo(std::uint16_t frame, bool play_after) {
 }
 
 void MovieClipObject::replayTo(std::uint16_t target, bool play_after) {
-  resetTimeline();
-  playing_ = true;
-  enterFrame(1);
-  for (std::uint16_t f = 1; f < target; ++f) {
-    // Frames replayed only to reach the target still run their scripts, but a
-    // stop() among them must not abort the goto; the target frame decides.
-    playing_ = true;
-    advanceFrame();
+  const std::uint16_t from = current_frame_;
+  if (from == 0 || target < from) {
+    // Control tags are deltas from the previous frame, so the state at an
+    // earlier frame is only reachable by rebuilding from frame 1.
+    resetTimeline();
+    for (std::uint16_t f = 1; f < target; ++f) {
+      enterFrameState(f);
+    }
+  } else {
+    // A forward goto moves the playhead like playback does: the control tags in
+    // between apply, so instances placed earlier (and movies loaded into them)
+    // survive. Flash does not run the frames it skips.
+    for (std::uint16_t f = static_cast<std::uint16_t>(from + 1); f < target; ++f) {
+      enterFrameState(f);
+    }
   }
-  if (playing_) {
+  playing_ = true;
+  enterFrame(target);
+  if (isDisplayObjectAlive(this) && playing_) {
     playing_ = play_after;
   }
   // Objects created while seeking are on screen already; the next tick moves them.

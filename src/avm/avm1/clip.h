@@ -107,8 +107,9 @@ class Runtime : public FrameScriptSink {
   Atom getGlobal(std::string_view name);
   void setGlobal(std::string_view name, Atom value);
 
-  /// The clip a value refers to, when it is a clip object.
-  DisplayObject* resolveClip(Atom value);
+  /// The clip a value refers to: a clip object, or a target path string.
+  /// Relative paths resolve from `relative_to` (an empty path is that clip).
+  DisplayObject* resolveClip(Atom value, DisplayObject* relative_to = nullptr);
 
   /// `this` for the block currently running.
   Atom currentThis() const noexcept {
@@ -209,6 +210,8 @@ class Runtime : public FrameScriptSink {
   void setMovieBase(std::filesystem::path base);
   /// Byte size of the main movie, reported by getBytesTotal/getBytesLoaded.
   void setMovieBytes(std::size_t bytes) { movie_bytes_ = bytes; }
+  /// Bytes reported by getBytesLoaded/getBytesTotal for `target`.
+  std::size_t clipBytes(const DisplayObject& target) const;
   std::size_t movieBytes() const noexcept { return movie_bytes_; }
   const std::filesystem::path& movieBase() const noexcept { return movie_base_; }
 

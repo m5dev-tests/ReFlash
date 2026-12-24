@@ -482,6 +482,18 @@ void testSpriteTimelineControls() {
   // instance survives the wrap and only its attributes were updated.
   CHECK(clip->childAt(0) == moving_child);
 
+  // A goto that names the frame the clip is already on only changes the play
+  // state: rebuilding the frame would recreate the instances it placed.
+  CHECK(clip->currentFrame() == 1);
+  DisplayObject* kept_child = clip->childAt(0);
+  CHECK(clip->gotoAndPlay(clip->currentFrame()));
+  CHECK(clip->isPlaying());
+  CHECK(clip->currentFrame() == 1);
+  CHECK(clip->childAt(0) == kept_child);
+  CHECK(clip->gotoAndStop(clip->currentFrame()));
+  CHECK(!clip->isPlaying());
+  CHECK(clip->childAt(0) == kept_child);
+
   CHECK(!clip->gotoAndStop(static_cast<std::uint16_t>(9)));
   CHECK(!clip->gotoAndStop("missing"));
   CHECK(!clip->gotoAndPlay(static_cast<std::uint16_t>(0)));
@@ -672,9 +684,9 @@ void testSymbolClassScript() {
     std::fprintf(stderr, "  script: %s\n", result.message.c_str());
   }
 
-  // The shape is re-placed when the script jumps, so Icon is constructed twice:
-  // once for the SymbolClass binding and once as a fresh instance on the seek.
-  const std::vector<std::string> expected{"icon", "main", "script", "icon", "2"};
+  // The jump applies frame 2's control tags, which place nothing new: the Icon
+  // instance from frame 1 survives the seek and is constructed once.
+  const std::vector<std::string> expected{"icon", "main", "script", "2"};
   if (traces != expected) {
     std::fprintf(stderr, "  traces:");
     for (const auto& line : traces) {

@@ -985,7 +985,7 @@ Result Machine::runLoop(std::size_t stop_depth) {
             return fail("GetProperty: stack underflow");
           }
           Atom value = Atom::undefined();
-          if (DisplayObject* clip = runtime_.resolveClip(object)) {
+          if (DisplayObject* clip = runtime_.resolveClip(object, target_)) {
             runtime_.readClipProperty(*clip, propertyName(index.toInt32()), value);
           }
           push(value);
@@ -998,7 +998,7 @@ Result Machine::runLoop(std::size_t stop_depth) {
           if (!pop(index) || !pop(object) || !pop(value)) {
             return fail("SetProperty: stack underflow");
           }
-          if (DisplayObject* clip = runtime_.resolveClip(object)) {
+          if (DisplayObject* clip = runtime_.resolveClip(object, target_)) {
             runtime_.writeClipProperty(*clip, propertyName(index.toInt32()), value);
           }
           continue;

@@ -495,9 +495,9 @@ class MovieClipObject final : public DisplayObjectContainer {
   void play() noexcept { playing_ = true; }
   void stop() noexcept { playing_ = false; }
 
-  /// Jumps to `frame` (1-based, clamped) or a label, replaying the timeline from
-  /// frame 1 so the display list matches what Flash would show. Returns false
-  /// when the frame or label does not exist.
+  /// Jumps to `frame` (1-based, clamped) or a label, rebuilding the display list
+  /// from frame 1's control tags so it matches what Flash would show. Returns
+  /// false when the frame or label does not exist.
   bool gotoAndStop(std::uint16_t frame);
   bool gotoAndStop(std::string_view label);
   bool gotoAndPlay(std::uint16_t frame);
@@ -512,6 +512,10 @@ class MovieClipObject final : public DisplayObjectContainer {
 
   /// Applies the control operations of `frame` to the display list.
   void enterFrame(std::uint16_t frame);
+
+  /// Moves the playhead and applies `frame`'s control operations, but runs no
+  /// scripts (used to rebuild the display list on the way to a goto target).
+  void enterFrameState(std::uint16_t frame);
 
   /// Hook inherited by every child sprite this clip creates.
   void setPlaceHook(const PlaceHook* hook) noexcept { hook_ = hook; }

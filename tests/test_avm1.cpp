@@ -722,6 +722,153 @@ void testAttachedClipTicksAndRunsLaterFrames() {
   CHECK(runtime.getVariable("done", {}, attached).toNumber() == 1.0);
 }
 
+std::vector<std::uint8_t> pushClipProperty(std::string_view path, int index) {
+  std::vector<std::uint8_t> code = actionPushStrings({std::string{path}});
+  appendTags(code, actionPushInts({index}));
+  appendTags(code, actionSimple(0x22));  // GetProperty
+  return code;
+}
+
+void testGetPropertyResolvesTargetPaths() {
+  // hoshi1's loading bar loops with `this.gotoAndPlay(_currentframe - 1)`,
+  // which the compiler emits as GetProperty("", 4). Property targets are target
+  // paths, so "" must name the clip running the script and "_root.inst" the
+  // clip at that path; resolving neither to a clip made the frame number NaN.
+  std::vector<std::uint8_t> sprite_tags = tagShowFrame();
+  std::vector<std::uint8_t> frame_two = pushClipProperty("", 4);
+  appendTags(frame_two, actionSimple(0x26));  // Trace
+  appendTags(frame_two, pushClipProperty("_root.inst", 4));
+  appendTags(frame_two, actionSimple(0x26));  // Trace
+  appendTags(sprite_tags, tagDoAction(frame_two));
+  appendTags(sprite_tags, tagShowFrame());
+
+  auto tags = tagDefineSprite(7, 2, sprite_tags);
+  appendTags(tags, tagExportAssets({{7, "sym"}}));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 100, 100}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  auto& root = fixture.stage->root();
+  root.rebuild();
+  runtime.runFrameActions(root, fixture.movie->frames[0]);
+
+  const auto attached = runtime.attachMovie(root, "sym", "inst", 3);
+  auto* clip = dynamic_cast<reflash::MovieClipObject*>(runtime.resolveClip(attached));
+  CHECK(clip != nullptr);
+  if (clip == nullptr) {
+    return;
+  }
+  fixture.stage->advanceFrame();
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(clip->currentFrame() == 2);
+  CHECK(runtime.traceLog().size() == 2);
+  if (runtime.traceLog().size() == 2) {
+    CHECK(runtime.traceLog()[0] == "2");
+    CHECK(runtime.traceLog()[1] == "2");
+  }
+}
+
+void testScriptGotoAndPlayFromCurrentFrame() {
+  // The loading bar's frame 2 is `this.gotoAndPlay(_currentframe - 1)`: it
+  // polls frame 1 until the load finishes. NaN there restarts the wrong frame.
+  std::vector<std::uint8_t> sprite_tags = tagShowFrame();
+  std::vector<std::uint8_t> frame_two = pushClipProperty("", 4);
+  appendTags(frame_two, actionSimple(0x4C));            // PushDuplicate
+  appendTags(frame_two, actionSimple(0x26));            // Trace
+  appendTags(frame_two, actionPushInts({1}));
+  appendTags(frame_two, actionSimple(0x0B));            // Subtract
+  appendTags(frame_two, actionPushInts({1}));           // one argument
+  appendTags(frame_two, actionPushStrings({"this"}));
+  appendTags(frame_two, actionSimple(0x1C));            // GetVariable
+  appendTags(frame_two, actionPushStrings({"gotoAndPlay"}));
+  appendTags(frame_two, actionSimple(0x52));            // CallMethod
+  appendTags(frame_two, actionSimple(0x17));            // Pop
+  appendTags(sprite_tags, tagDoAction(frame_two));
+  appendTags(sprite_tags, tagShowFrame());
+  appendTags(sprite_tags, tagShowFrame());
+
+  auto tags = tagDefineSprite(7, 3, sprite_tags);
+  appendTags(tags, tagExportAssets({{7, "sym"}}));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 100, 100}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  auto& root = fixture.stage->root();
+  root.rebuild();
+  runtime.runFrameActions(root, fixture.movie->frames[0]);
+
+  const auto attached = runtime.attachMovie(root, "sym", "loop", 3);
+  auto* clip = dynamic_cast<reflash::MovieClipObject*>(runtime.resolveClip(attached));
+  CHECK(clip != nullptr);
+  if (clip == nullptr) {
+    return;
+  }
+  CHECK(clip->totalFrames() == 3);
+  fixture.stage->advanceFrame();
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(runtime.traceLog().size() == 1);
+  if (runtime.traceLog().size() == 1) {
+    CHECK(runtime.traceLog()[0] == "2");
+  }
+  CHECK(clip->currentFrame() == 1);
+}
+
+void testGotoForwardSkipsIntermediateFrameActions() {
+  // hoshi1's stage wipe ends with `_root.gotoAndStop("main")`. Replaying every
+  // frame on the way there re-ran the loader and restarted the stage, so a goto
+  // must apply the skipped frames' control tags without running their actions.
+  auto shape_tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{40, 90, 200, 255});
+  auto tags = std::move(shape_tags);
+
+  std::vector<std::uint8_t> first = tagShowFrame();
+  appendTags(tags, first);
+
+  std::vector<std::uint8_t> second = actionPushStrings({"mid"});
+  appendTags(second, actionPushInts({1}));
+  appendTags(second, actionSimple(0x1D));  // SetVariable
+  appendTags(tags, tagDoAction(second));
+  appendTags(tags, tagShowFrame());
+
+  std::vector<std::uint8_t> third = actionPushStrings({"last"});
+  appendTags(third, actionPushInts({1}));
+  appendTags(third, actionSimple(0x1D));  // SetVariable
+  appendTags(tags, tagFrameLabel("last"));
+  appendTags(tags, tagDoAction(third));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 100, 100}, 24.0f, 3, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  auto& root = fixture.stage->root();
+  root.rebuild();
+  runtime.runFrameActions(root, fixture.movie->frames[0]);
+  CHECK(root.currentFrame() == 1);
+
+  runtime.gotoFrame(root, "last", true);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(root.currentFrame() == 3);
+  const reflash::Atom root_atom = runtime.clipValue(root);
+  CHECK(runtime.getVariable("mid", {}, root_atom).isUndefined());
+  CHECK(runtime.getVariable("last", {}, root_atom).toNumber() == 1.0);
+}
+
 void testScriptCreatedClipCanBeRemovedAtRootDepth() {
   // hoshi1's loading screen only advances once _root.mc_load.removeMovieClip()
   // succeeds, and mc_load was created by attachMovie at root level. Script
@@ -1047,6 +1194,9 @@ int main() {
   testRuntimeTargetResolution();
   testGetTimerCountsMovieTime();
   testByteSizeGettersReportBytes();
+  testGetPropertyResolvesTargetPaths();
+  testScriptGotoAndPlayFromCurrentFrame();
+  testGotoForwardSkipsIntermediateFrameActions();
 
   if (g_failures == 0) {
     std::printf("avm1: all checks passed\n");
