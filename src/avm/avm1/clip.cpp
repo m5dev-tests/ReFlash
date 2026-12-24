@@ -529,6 +529,11 @@ Atom Runtime::getVariable(std::string_view path, std::span<const Atom> scope, At
   // Innermost scope first, then `this`, then the current clip, then globals.
   Atom base = Atom::undefined();
   bool found_base = false;
+  if (parts[0] == "this") {
+    // `this` is the call's receiver, not a resolvable clip path.
+    base = this_value;
+    found_base = true;
+  }
   for (auto it = scope.rbegin(); it != scope.rend() && !found_base; ++it) {
     auto* object = asScriptObject(*it);
     if (object == nullptr) {

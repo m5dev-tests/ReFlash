@@ -104,21 +104,25 @@ InkBox inkBoxOfColour(const Surface& surface, Rgba8 colour, int tolerance = 24) 
 
 // --- SWF writers for font/text tags ---------------------------------------
 
-/// One glyph: a filled rectangle, expressed as a SHAPE record with no styles.
+/// One glyph: a filled rectangle. Glyph outlines start with the fill/line bit
+/// counts byte, then plain shape records.
 std::vector<std::uint8_t> glyphRectangle(std::int32_t x0, std::int32_t y0, std::int32_t x1,
                                          std::int32_t y1) {
   BitWriter writer;
+  writer.ub(4, 1);  // one fill style
+  writer.ub(4, 0);  // no line styles
   const auto move_bits =
       std::max({BitWriter::requiredBits(x0), BitWriter::requiredBits(y0), 1u});
   writer.ub(1, 0);  // not an edge
   writer.ub(1, 0);  // StateNewStyles
   writer.ub(1, 0);  // StateLineStyle
   writer.ub(1, 0);  // StateFillStyle1
-  writer.ub(1, 0);  // StateFillStyle0
+  writer.ub(1, 1);  // StateFillStyle0
   writer.ub(1, 1);  // StateMoveTo
   writer.ub(5, move_bits);
   writer.sb(move_bits, x0);
   writer.sb(move_bits, y0);
+  writer.ub(1, 1);  // FillStyle0 = 1
 
   const auto edge = [&writer](std::int32_t dx, std::int32_t dy) {
     const unsigned bits =
@@ -266,14 +270,16 @@ std::vector<std::uint8_t> tagDefineText(std::uint16_t character_id, const swf::R
   writer.u8(16);  // AdvanceBits
 
   for (const auto& run : runs) {
-    writer.ub(1, 1);  // TypeFlag
-    writer.ub(3, 0);  // reserved
-    writer.ub(1, 1);  // HasFont
-    writer.ub(1, 1);  // HasColor
-    writer.ub(1, 1);  // HasYOffset
-    writer.ub(1, 1);  // HasXOffset
+    // TypeFlag, StyleFlagsPresent, reserved[2], HasColor, HasFont, HasXOffset,
+    // HasYOffset.
+    writer.ub(1, 1);
+    writer.ub(1, 0);
+    writer.ub(2, 0);
+    writer.ub(1, 1);
+    writer.ub(1, 1);
+    writer.ub(1, 1);
+    writer.ub(1, 1);
     writer.u16(run.font_id);
-    writer.u16(run.text_height);
     if (text2) {
       writer.rgba(run.color);
     } else {
@@ -283,6 +289,7 @@ std::vector<std::uint8_t> tagDefineText(std::uint16_t character_id, const swf::R
     }
     writer.u16(static_cast<std::uint16_t>(run.x_offset));
     writer.u16(static_cast<std::uint16_t>(run.y_offset));
+    writer.u16(run.text_height);
     writer.u8(static_cast<std::uint8_t>(run.glyphs.size()));
     for (const auto& [index, advance] : run.glyphs) {
       writer.ub(16, index);

@@ -74,12 +74,16 @@ class ShapeParser {
     return shape;
   }
 
-  /// Glyph variant: records only, one synthetic white fill style.
+  /// Glyph variant: a fill/line bit-count byte then records, one synthetic
+  /// white fill style.
   std::optional<Shape> parseGlyph(Diagnostic* diagnostic, std::size_t* consumed) {
     Shape shape;
     shape.version = version_;
+    stage_ = "glyph bit counts";
+    const std::uint32_t fill_bits = ub(4);
+    const std::uint32_t line_bits = ub(4);
     stage_ = "glyph records";
-    readShapeRecords(shape, 0, 0);
+    readShapeRecords(shape, fill_bits, line_bits);
     if (failed_) {
       if (diagnostic != nullptr) {
         *diagnostic = diag_;

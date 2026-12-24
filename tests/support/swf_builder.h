@@ -802,20 +802,21 @@ inline std::vector<std::uint8_t> actionPushBool(bool value) {
   return actionWithPayload(0x96, {5, static_cast<std::uint8_t>(value ? 1 : 0)});
 }
 
-/// ActionInitArray (0x42): UI32 element count follows the opcode.
+/// ActionInitArray (0x42): the element count is popped from the stack, so the
+/// caller pushes the values first and this appends the count plus the opcode.
 inline std::vector<std::uint8_t> actionInitArray(std::uint32_t count) {
-  return {0x42, static_cast<std::uint8_t>(count & 0xFFu),
-          static_cast<std::uint8_t>((count >> 8) & 0xFFu),
-          static_cast<std::uint8_t>((count >> 16) & 0xFFu),
-          static_cast<std::uint8_t>((count >> 24) & 0xFFu)};
+  auto out = actionPushInts({static_cast<std::int32_t>(count)});
+  const auto op = actionSimple(0x42);
+  out.insert(out.end(), op.begin(), op.end());
+  return out;
 }
 
-/// ActionInitObject (0x43): UI32 property count follows the opcode.
+/// ActionInitObject (0x43): the property count is popped from the stack.
 inline std::vector<std::uint8_t> actionInitObject(std::uint32_t count) {
-  return {0x43, static_cast<std::uint8_t>(count & 0xFFu),
-          static_cast<std::uint8_t>((count >> 8) & 0xFFu),
-          static_cast<std::uint8_t>((count >> 16) & 0xFFu),
-          static_cast<std::uint8_t>((count >> 24) & 0xFFu)};
+  auto out = actionPushInts({static_cast<std::int32_t>(count)});
+  const auto op = actionSimple(0x43);
+  out.insert(out.end(), op.begin(), op.end());
+  return out;
 }
 
 /// ActionGotoFrame (0x81): 0-based frame index.

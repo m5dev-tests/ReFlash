@@ -379,6 +379,51 @@ void testRuntimeStopsTimeline() {
   CHECK(!fixture.stage->root().isPlaying());
 }
 
+void testSelfReferencingGotoDoesNotRecurse() {
+  // A frame whose action gotos its own frame: Flash replays it over time, so the
+  // seek must not recurse into itself (that used to blow the stack).
+  auto tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{9, 9, 9, 255});
+  PlaceSpec place_spec{};
+  place_spec.depth = 1;
+  place_spec.character_id = 2;
+  appendTags(tags, tagPlaceObject2(place_spec));
+  appendTags(tags, tagShowFrame());
+
+  // this.gotoAndPlay(2) on frame 2.
+  std::vector<std::uint8_t> actions = actionPushInts({2, 1});
+  appendTags(actions, actionPushStrings({"this"}));
+  appendTags(actions, actionSimple(0x1C));  // GetVariable
+  appendTags(actions, actionPushStrings({"gotoAndPlay"}));
+  appendTags(actions, actionSimple(0x52));  // CallMethod
+  appendTags(tags, tagDoAction(actions));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 2, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  auto& root = fixture.stage->root();
+  root.rebuild();
+  CHECK(root.currentFrame() == 1);
+  runtime.runFrameActions(root, fixture.movie->frames[0]);
+  fixture.stage->advanceFrame();  // enters frame 2, whose action gotos frame 2
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(root.currentFrame() == 2);
+  CHECK(root.isPlaying());
+  // A goto to the frame already playing is a no-op, so the clip keeps cycling
+  // instead of recursing.
+  for (int tick = 0; tick < 6; ++tick) {
+    fixture.stage->advanceFrame();
+    CHECK(root.currentFrame() == 1 || root.currentFrame() == 2);
+  }
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(root.isPlaying());
+}
+
 void testRuntimeClipProperties() {
   // _x = 40; _alpha = 50 on a placed clip, via SetProperty.
   auto tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{1, 2, 3, 255});
@@ -539,6 +584,7 @@ int main() {
   testRuntimeClipProperties();
   testRuntimeInterval();
   testRuntimeVariableBoundText();
+  testSelfReferencingGotoDoesNotRecurse();
   testRuntimeTargetResolution();
 
   if (g_failures == 0) {

@@ -363,7 +363,7 @@ struct Frame {
   Atom this_value{Atom::undefined()};
   Atom locals{Atom::undefined()};
   std::vector<Atom> scope;
-  std::array<Atom, 4> registers{};
+  std::array<Atom, 256> registers{};
   std::uint8_t register_count{0};
 };
 
@@ -519,8 +519,50 @@ namespace {
 
 /// Binds a function's declared parameters into a fresh locals object and its
 /// register slots, so both direct invokes and nested calls see the arguments.
+// DefineFunction2 flag bits that preload a value into a fixed register slot.
+enum : std::uint16_t {
+  kPreloadThis = 0x0001,
+  kPreloadParent = 0x0002,
+  kPreloadRoot = 0x0004,
+  kPreloadSuper = 0x0010,
+  kPreloadArguments = 0x0040,
+  kSuppressThis = 0x0080,
+  kPreloadGlobal = 0x0100,
+};
+
 void bindParameters(Runtime& runtime, const FunctionObject::Spec& spec,
                     std::span<const Atom> args, Frame& frame) {
+  const auto scope = std::span<const Atom>{frame.scope};
+  const auto preload = [&frame](std::uint8_t slot, Atom value) {
+    if (slot >= frame.registers.size()) {
+      return;
+    }
+    frame.registers[slot] = value;
+    frame.register_count =
+        std::max(frame.register_count, static_cast<std::uint8_t>(slot + 1));
+  };
+  if ((spec.flags & kSuppressThis) != 0) {
+    frame.this_value = Atom::undefined();
+  }
+  if ((spec.flags & kPreloadThis) != 0) {
+    preload(1, frame.this_value);
+  }
+  if ((spec.flags & kPreloadParent) != 0) {
+    preload(2, runtime.getVariable("_parent", scope, frame.this_value));
+  }
+  if ((spec.flags & kPreloadRoot) != 0) {
+    preload(3, runtime.getVariable("_root", scope, frame.this_value));
+  }
+  if ((spec.flags & kPreloadSuper) != 0) {
+    preload(4, Atom::undefined());
+  }
+  if ((spec.flags & kPreloadArguments) != 0) {
+    preload(5, makeArray(std::vector<Atom>{args.begin(), args.end()}));
+  }
+  if ((spec.flags & kPreloadGlobal) != 0) {
+    preload(6, runtime.getVariable("_global", scope, frame.this_value));
+  }
+
   Atom locals = makeObject();
   for (std::size_t i = 0; i < spec.parameters.size(); ++i) {
     const Atom value = i < args.size() ? args[i] : Atom::undefined();
@@ -600,11 +642,16 @@ Result Machine::execute(std::span<const std::uint8_t> code, std::span<const Atom
   root.stack_base = 0;
   root.this_value = root_this_;
   root.register_count = register_count;
-  root.locals = makeObject();
   root.scope = root_scope_;
-  root.scope.push_back(root.locals);
   if (spec != nullptr) {
     bindParameters(runtime_, *spec, args, root);
+  } else {
+    // A timeline script has no frame of its own: its variables are the clip's,
+    // so `function f(){}` and `DefineLocal` persist on the clip afterwards.
+    root.locals = root_this_;
+    if (root_this_.isObject()) {
+      root.scope.push_back(root_this_);
+    }
   }
   frames_.push_back(std::move(root));
   return runLoop();
@@ -988,12 +1035,13 @@ Result Machine::runLoop(std::size_t stop_depth) {
         }
         case kDefineLocal:
         case kDefineLocal2: {
-          Atom name;
-          if (!pop(name)) {
-            return fail("DefineLocal: stack underflow");
-          }
+          // Stack: name, value (value on top).
           Atom value = Atom::undefined();
           if (opcode == kDefineLocal && !pop(value)) {
+            return fail("DefineLocal: stack underflow");
+          }
+          Atom name;
+          if (!pop(name)) {
             return fail("DefineLocal: stack underflow");
           }
           runtime_.setMember(current.locals, toString(name), value);
@@ -1033,11 +1081,13 @@ Result Machine::runLoop(std::size_t stop_depth) {
           continue;
         }
         case kInitArray: {
-          std::uint32_t count = 0;
-          if (!code.u32(count)) {
-            return fail("InitArray: truncated count");
+          // The element count is a stack value, not an inline operand.
+          Atom count_atom;
+          if (!pop(count_atom)) {
+            return fail("InitArray: stack underflow");
           }
-          current.ip += code.position() - 1;
+          const auto count =
+              static_cast<std::uint32_t>(std::max<std::int32_t>(0, count_atom.toInt32()));
           if (count > 65536) {
             return fail("InitArray: unreasonable element count");
           }
@@ -1049,11 +1099,12 @@ Result Machine::runLoop(std::size_t stop_depth) {
           continue;
         }
         case kInitObject: {
-          std::uint32_t count = 0;
-          if (!code.u32(count)) {
-            return fail("InitObject: truncated count");
+          Atom count_atom;
+          if (!pop(count_atom)) {
+            return fail("InitObject: stack underflow");
           }
-          current.ip += code.position() - 1;
+          const auto count =
+              static_cast<std::uint32_t>(std::max<std::int32_t>(0, count_atom.toInt32()));
           if (count > 65536) {
             return fail("InitObject: unreasonable property count");
           }

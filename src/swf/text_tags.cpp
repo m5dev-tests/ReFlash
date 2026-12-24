@@ -403,17 +403,17 @@ std::optional<TextDefinition> parseDefineText(TagCode code, std::span<const std:
   // Record state persists across TEXTRECORDs until a later record overrides it.
   TextRun state;
   while (!parser.failed()) {
-    if (parser.ub(1) == 0) {
+    const std::uint8_t flags = parser.u8();
+    if ((flags & 0x80) == 0) {
       break;
     }
-    (void)parser.ub(3);  // reserved
-    const bool has_font = parser.ub(1) != 0;
-    const bool has_color = parser.ub(1) != 0;
-    const bool has_y_offset = parser.ub(1) != 0;
-    const bool has_x_offset = parser.ub(1) != 0;
+    // Bits are: type, style-present, reserved[2], colour, font, x, y.
+    const bool has_font = (flags & 0x04) != 0;
+    const bool has_color = (flags & 0x08) != 0;
+    const bool has_x_offset = (flags & 0x02) != 0;
+    const bool has_y_offset = (flags & 0x01) != 0;
     if (has_font) {
       state.font_id = parser.u16();
-      state.text_height = parser.u16();
     }
     if (has_color) {
       if (text.has_alpha) {
@@ -428,6 +428,10 @@ std::optional<TextDefinition> parseDefineText(TagCode code, std::span<const std:
     }
     if (has_y_offset) {
       state.y_offset = parser.i16();
+    }
+    // TextHeight follows the offsets, not the font id.
+    if (has_font) {
+      state.text_height = parser.u16();
     }
 
     const std::uint8_t glyph_count = parser.u8();

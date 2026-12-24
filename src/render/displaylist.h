@@ -34,6 +34,11 @@ using CharacterId = std::uint16_t;
 /// whole movie; pointers handed out by find*() live as long as the dictionary.
 class CharacterDictionary {
  public:
+
+  /// Process-unique id: two movies can define the same character ids, so
+  /// texture cache keys must be namespaced per dictionary.
+  std::uint16_t uniqueId() const noexcept { return unique_id_; }
+
   void addShape(const swf::Shape& shape);
   void addSprite(swf::SpriteDefinition sprite);
   void addBitmap(swf::DecodedBitmap bitmap);
@@ -73,6 +78,8 @@ class CharacterDictionary {
   bool empty() const noexcept { return size() == 0; }
 
  private:
+  std::uint16_t unique_id_{nextUniqueId()};
+  static std::uint16_t nextUniqueId();
   std::unordered_map<CharacterId, swf::Shape> shapes_;
   std::unordered_map<CharacterId, swf::SpriteDefinition> sprites_;
   std::unordered_map<CharacterId, swf::DecodedBitmap> bitmaps_;
@@ -525,6 +532,7 @@ class MovieClipObject final : public DisplayObjectContainer {
   std::unique_ptr<DisplayObject> createObject(CharacterId character_id,
                                               const swf::PlaceObjectTag& place);
   void seekTo(std::uint16_t frame, bool play_after);
+  void replayTo(std::uint16_t target, bool play_after);
   void resetTimeline();
 
   const CharacterDictionary* dictionary_{nullptr};
@@ -532,6 +540,12 @@ class MovieClipObject final : public DisplayObjectContainer {
   std::uint16_t total_frames_{1};
   std::uint16_t current_frame_{1};
   bool playing_{true};
+  /// Set while a seek replays the timeline; nested gotos from frame actions are
+  /// queued instead of recursing (a frame that gotos its own frame would
+  /// otherwise loop forever).
+  bool seeking_{false};
+  std::optional<std::uint16_t> pending_seek_;
+  bool pending_play_{false};
   const std::vector<std::pair<std::string, std::uint16_t>>* labels_{nullptr};
   const PlaceHook* hook_{nullptr};
   FrameScriptSink* frame_script_{nullptr};
@@ -584,7 +598,7 @@ class TextureCache {
  public:
   /// Texture for `id` at `version`, uploading `surface` on first use or when
   /// the version changes (kNoTexture on failure).
-  TextureHandle texture(CharacterId id, const Surface& surface, Backend& backend,
+  TextureHandle texture(std::uint32_t key, const Surface& surface, Backend& backend,
                         std::uint32_t version = 0);
 
   /// Releases every handle created so far; the cache is empty afterwards.
@@ -601,7 +615,7 @@ class TextureCache {
     std::uint32_t version{0};
   };
 
-  std::unordered_map<CharacterId, Entry> handles_;
+  std::unordered_map<std::uint32_t, Entry> handles_;
   std::vector<TextureHandle> all_;
 };
 

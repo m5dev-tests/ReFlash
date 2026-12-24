@@ -1,6 +1,7 @@
 #include "render/displaylist.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <string>
@@ -139,6 +140,11 @@ void applyPlaceFields(DisplayObject& object, const swf::PlaceObjectTag& place) {
 }  // namespace
 
 // --- CharacterDictionary ---------------------------------------------------
+
+std::uint16_t CharacterDictionary::nextUniqueId() {
+  static std::atomic<std::uint16_t> counter{1};
+  return counter.fetch_add(1, std::memory_order_relaxed);
+}
 
 void CharacterDictionary::addShape(const swf::Shape& shape) {
   shapes_[shape.character_id] = shape;
@@ -523,6 +529,15 @@ void MovieClipObject::step(int delta) {
 }
 
 void MovieClipObject::advanceFrame() {
+  if (!seeking_ && pending_seek_) {
+    // A frame action's goto that was held back so a self-referencing frame
+    // advances instead of recursing.
+    const auto target = *pending_seek_;
+    const bool play = pending_play_;
+    pending_seek_.reset();
+    seekTo(target, play);
+    return;
+  }
   if (playing_ && frames_ != nullptr && !frames_->empty()) {
     const auto next = current_frame_ >= total_frames_ ? std::uint16_t{1}
                                                      : static_cast<std::uint16_t>(current_frame_ + 1);
@@ -568,6 +583,29 @@ void MovieClipObject::unloadTimeline() {
 
 void MovieClipObject::seekTo(std::uint16_t frame, bool play_after) {
   const auto target = std::clamp<std::uint16_t>(frame, 1, total_frames_);
+  if (seeking_) {
+    // A frame action asked for another goto while the timeline was replaying;
+    // queue it so the stack cannot grow without bound.
+    pending_seek_ = target;
+    pending_play_ = play_after;
+    return;
+  }
+  seeking_ = true;
+  replayTo(target, play_after);
+  if (pending_seek_) {
+    const auto next = *pending_seek_;
+    const bool play = pending_play_;
+    pending_seek_.reset();
+    // A goto back to the frame just entered is what a self-referencing frame
+    // does; replaying it here would loop forever, so it waits for the next tick.
+    if (next != current_frame_ || play != playing_) {
+      replayTo(next, play);
+    }
+  }
+  seeking_ = false;
+}
+
+void MovieClipObject::replayTo(std::uint16_t target, bool play_after) {
   resetTimeline();
   playing_ = true;
   enterFrame(1);
@@ -1290,9 +1328,9 @@ void Stage::setScale(float scale) {
 }
 
 
-TextureHandle TextureCache::texture(CharacterId id, const Surface& surface, Backend& backend,
+TextureHandle TextureCache::texture(std::uint32_t key, const Surface& surface, Backend& backend,
                                    std::uint32_t version) {
-  Entry& entry = handles_[id];
+  Entry& entry = handles_[key];
   if (entry.handle != kNoTexture && entry.version == version) {
     return entry.handle;
   }
@@ -1386,6 +1424,9 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
 
   const CharacterDictionary& characters_for_object =
       object.dictionary() != nullptr ? *object.dictionary() : characters;
+  // Character ids are per movie, so cache keys carry the dictionary's id.
+  const std::uint32_t texture_namespace =
+      static_cast<std::uint32_t>(characters_for_object.uniqueId()) << 16;
 
   if (object.isShape()) {
     const auto& shape_object = static_cast<const ShapeObject&>(object);
@@ -1396,7 +1437,7 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
     // Shapes are immutable, so one texture per character is enough and it
     // cannot outlive the object that requested it.
     const TextureHandle handle =
-        textures.texture(shape_object.characterId(), raster->surface, backend);
+        textures.texture(texture_namespace | shape_object.characterId(), raster->surface, backend);
     if (handle == kNoTexture) {
       return;
     }
@@ -1424,8 +1465,9 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
     if (bitmap == nullptr || bitmap->empty()) {
       return;
     }
-    const TextureHandle handle = textures.texture(bitmap_object.cacheKey(), *bitmap, backend,
-                                                  bitmap_object.contentVersion());
+    const TextureHandle handle =
+        textures.texture(texture_namespace | bitmap_object.cacheKey(), *bitmap, backend,
+                         bitmap_object.contentVersion());
     if (handle == kNoTexture) {
       return;
     }
@@ -1448,8 +1490,9 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
     if (rendered == nullptr || rendered->surface.empty()) {
       return;
     }
-    const TextureHandle handle = textures.texture(text_object.cacheKey(), rendered->surface,
-                                                  backend, text_object.contentVersion());
+    const TextureHandle handle =
+        textures.texture(texture_namespace | text_object.cacheKey(), rendered->surface, backend,
+                         text_object.contentVersion());
     if (handle == kNoTexture) {
       return;
     }
