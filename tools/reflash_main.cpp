@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -109,11 +110,17 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  reflash::host::SdlHost host{options};
+  // The browser main loop unwinds the C stack so main() never returns, which
+  // would destroy a stack-allocated host mid-frame; keep it alive on the heap.
+  auto host = std::make_unique<reflash::host::SdlHost>(options);
   std::string error;
-  if (!host.open(&error)) {
+  if (!host->open(&error)) {
     std::fprintf(stderr, "reflash: %s\n", error.c_str());
     return 1;
   }
-  return host.run();
+  if (host->run() != 0) {
+    return 1;
+  }
+  host.release();
+  return 0;
 }

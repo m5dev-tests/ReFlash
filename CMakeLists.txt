@@ -13,32 +13,67 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
 endif()
 
-find_package(ZLIB REQUIRED)
-find_package(LibLZMA REQUIRED)
-find_package(JPEG REQUIRED)
-find_package(PNG REQUIRED)
-find_package(Freetype QUIET)
+# Wasm builds take every dependency from Emscripten ports (see
+# tools/build_wasm.sh): SDL2, zlib, libpng, libjpeg and freetype all ship there,
+# while liblzma and libmpg123 have no port, so ZWS/MP3 input is compiled out.
+if(EMSCRIPTEN)
+  set(REFLASH_USE_LZMA OFF CACHE BOOL "Decode LZMA-compressed (ZWS) movies" FORCE)
+  set(REFLASH_BUILD_TESTS OFF CACHE BOOL "Build the test executables" FORCE)
+else()
+  option(REFLASH_USE_LZMA "Decode LZMA-compressed (ZWS) movies" ON)
+endif()
+option(REFLASH_BUILD_TESTS "Build the test executables" ON)
+
+# Every dependency is a CMake package on desktop; in Wasm they come from
+# Emscripten ports, whose -sUSE_* flags install headers into the sysroot and
+# link the library, so there is nothing for find_package to discover.
+set(REFLASH_PORT_FLAGS "")
+set(REFLASH_DEP_LIBS "")
+if(EMSCRIPTEN)
+  set(REFLASH_PORT_FLAGS
+    -sUSE_ZLIB=1 -sUSE_LIBPNG=1 -sUSE_LIBJPEG=1 -sUSE_FREETYPE=1)
+  set(FREETYPE_FOUND TRUE)
+else()
+  find_package(ZLIB REQUIRED)
+  find_package(JPEG REQUIRED)
+  find_package(PNG REQUIRED)
+  find_package(Freetype QUIET)
+  if(REFLASH_USE_LZMA)
+    find_package(LibLZMA REQUIRED)
+  endif()
+  list(APPEND REFLASH_DEP_LIBS ZLIB::ZLIB JPEG::JPEG PNG::PNG)
+endif()
 
 # libmpg123 decodes the MP3 frames SWF stores in DefineSound/SoundStreamBlock.
 # Debian ships no CMake config for it, so probe the header and library directly.
-find_path(MPG123_INCLUDE_DIR mpg123.h PATH_SUFFIXES x86_64-linux-gnu aarch64-linux-gnu
-  PATHS /usr/include /usr/local/include)
-find_library(MPG123_LIBRARY NAMES mpg123 libmpg123
-  PATHS /usr/lib /usr/local/lib /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu)
+# There is no Wasm port, and probing would find the host's library, so skip it.
+if(NOT EMSCRIPTEN)
+  find_path(MPG123_INCLUDE_DIR mpg123.h PATH_SUFFIXES x86_64-linux-gnu aarch64-linux-gnu
+    PATHS /usr/include /usr/local/include)
+  find_library(MPG123_LIBRARY NAMES mpg123 libmpg123
+    PATHS /usr/lib /usr/local/lib /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu)
+endif()
 
 # SDL2 for the interactive player. Debian/Ubuntu ship an sdl2-config script but
 # no CMake package config, and pkg-config is not guaranteed, so probe the usual
 # locations directly.
 option(REFLASH_BUILD_PLAYER "Build the interactive SDL2 player (reflash)" ON)
 if(REFLASH_BUILD_PLAYER)
-  find_path(SDL2_INCLUDE_DIR SDL.h
-    PATH_SUFFIXES SDL2 include/SDL2
-    PATHS /usr/include /usr/local/include)
-  find_library(SDL2_LIBRARY NAMES SDL2 libSDL2
-    PATHS /usr/lib /usr/local/lib /usr/lib/x86_64-linux-gnu)
-  if(NOT SDL2_INCLUDE_DIR OR NOT SDL2_LIBRARY)
-    message(STATUS "SDL2 not found: the reflash player will not be built")
-    set(REFLASH_BUILD_PLAYER OFF)
+  if(EMSCRIPTEN)
+    # The SDL2 port (-sUSE_SDL=2) installs its headers in the sysroot and adds
+    # the include path itself, so there is no directory to search for.
+    set(SDL2_INCLUDE_DIR "")
+    set(SDL2_LIBRARY "")
+  else()
+    find_path(SDL2_INCLUDE_DIR SDL.h
+      PATH_SUFFIXES SDL2 include/SDL2
+      PATHS /usr/include /usr/local/include)
+    find_library(SDL2_LIBRARY NAMES SDL2 libSDL2
+      PATHS /usr/lib /usr/local/lib /usr/lib/x86_64-linux-gnu)
+    if(NOT SDL2_INCLUDE_DIR OR NOT SDL2_LIBRARY)
+      message(STATUS "SDL2 not found: the reflash player will not be built")
+      set(REFLASH_BUILD_PLAYER OFF)
+    endif()
   endif()
 endif()
 
@@ -99,10 +134,19 @@ target_include_directories(reflash_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
+target_compile_definitions(reflash_core PUBLIC REFLASH_HAVE_LZMA=$<BOOL:${REFLASH_USE_LZMA}>)
+
 target_link_libraries(reflash_core
-  PUBLIC ZLIB::ZLIB LibLZMA::LibLZMA
-  PRIVATE reflash_warnings JPEG::JPEG PNG::PNG
+  PUBLIC ${REFLASH_DEP_LIBS}
+  PRIVATE reflash_warnings
 )
+if(REFLASH_PORT_FLAGS)
+  target_compile_options(reflash_core PUBLIC ${REFLASH_PORT_FLAGS})
+  target_link_options(reflash_core PUBLIC ${REFLASH_PORT_FLAGS})
+endif()
+if(REFLASH_USE_LZMA)
+  target_link_libraries(reflash_core PUBLIC LibLZMA::LibLZMA)
+endif()
 
 if(MPG123_INCLUDE_DIR AND MPG123_LIBRARY)
   target_compile_definitions(reflash_core PRIVATE REFLASH_HAVE_MPG123=1)
@@ -115,7 +159,9 @@ endif()
 
 if(FREETYPE_FOUND)
   target_compile_definitions(reflash_core PRIVATE REFLASH_HAVE_FREETYPE=1)
-  target_link_libraries(reflash_core PRIVATE Freetype::Freetype)
+  if(NOT EMSCRIPTEN)
+    target_link_libraries(reflash_core PRIVATE Freetype::Freetype)
+  endif()
 endif()
 
 add_executable(swfdump tools/swfdump.cpp)
@@ -133,20 +179,47 @@ if(REFLASH_BUILD_PLAYER)
     PUBLIC ${SDL2_INCLUDE_DIR}
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(reflash_host PUBLIC reflash_core PRIVATE ${SDL2_LIBRARY} reflash_warnings)
+  if(EMSCRIPTEN)
+    target_compile_options(reflash_host PUBLIC -sUSE_SDL=2)
+    target_link_options(reflash_host PUBLIC -sUSE_SDL=2)
+  endif()
 
   add_executable(reflash tools/reflash_main.cpp)
   target_link_libraries(reflash PRIVATE reflash_host reflash_core reflash_warnings)
+
+  if(EMSCRIPTEN)
+    # Browser player: reflash.js + reflash.wasm (plus reflash.data when movies
+    # are preloaded), driven by web/index.html through requestAnimationFrame.
+    set(REFLASH_WASM_LINK_FLAGS "" CACHE STRING
+        "Extra emcc link flags for the browser player, e.g. --preload-file")
+    separate_arguments(REFLASH_WASM_LINK_FLAGS_LIST UNIX_COMMAND "${REFLASH_WASM_LINK_FLAGS}")
+    set_target_properties(reflash PROPERTIES SUFFIX ".js" OUTPUT_NAME "reflash")
+    target_link_options(reflash PRIVATE ${REFLASH_WASM_LINK_FLAGS_LIST}
+      -sUSE_ZLIB=1
+      -sUSE_LIBPNG=1
+      -sUSE_LIBJPEG=1
+      -sUSE_FREETYPE=1
+      -sALLOW_MEMORY_GROWTH=1
+      -sEXIT_RUNTIME=0
+      -sINVOKE_RUN=0
+      -sFORCE_FILESYSTEM=1
+      -sSTACK_SIZE=8388608
+      -sEXPORTED_FUNCTIONS=_main
+      -sEXPORTED_RUNTIME_METHODS=FS,callMain
+    )
+  endif()
 endif()
 
 enable_testing()
 
-if(REFLASH_BUILD_PLAYER)
+if(REFLASH_BUILD_TESTS AND REFLASH_BUILD_PLAYER)
   add_executable(test_host tests/test_host.cpp)
   target_link_libraries(test_host PRIVATE reflash_host reflash_core reflash_warnings)
   add_test(NAME host COMMAND test_host)
   set_tests_properties(host PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
 endif()
 
+if(REFLASH_BUILD_TESTS)
 add_executable(test_sanity tests/test_sanity.cpp)
 target_link_libraries(test_sanity PRIVATE reflash_core reflash_warnings)
 add_test(NAME sanity COMMAND test_sanity)
@@ -202,3 +275,5 @@ add_test(NAME audio COMMAND test_audio)
 add_executable(test_avm1 tests/test_avm1.cpp)
 target_link_libraries(test_avm1 PRIVATE reflash_core reflash_warnings)
 add_test(NAME avm1 COMMAND test_avm1)
+
+endif()  # REFLASH_BUILD_TESTS

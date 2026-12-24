@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ReFlash — SWF player</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px; padding: 24px;
+    background: radial-gradient(circle at 50% 0%, #1d2735 0%, #0c1016 60%, #070a0e 100%);
+    color: #d7dee8; font: 14px/1.5 ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  }
+  header { text-align: center; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: .02em; }
+  h1 span { color: #6fb2ff; }
+  p.tag { margin: 4px 0 0; color: #7f8c9d; font-size: 12.5px; }
+  #frame {
+    position: relative; padding: 10px; border-radius: 12px;
+    background: #10161f; border: 1px solid #1e2836;
+    box-shadow: 0 18px 50px rgba(0, 0, 0, .55);
+  }
+  canvas { display: block; border-radius: 6px; background: #000; outline: none; }
+  #status { min-height: 20px; font-size: 12.5px; color: #8b98a8; }
+  #status.error { color: #ff8a80; }
+  #console {
+    width: min(760px, 100%); max-height: 130px; overflow: auto; padding: 8px 10px;
+    border-radius: 8px; background: #0a0e14; border: 1px solid #1b2431;
+    font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: #93a1b1;
+    white-space: pre-wrap;
+  }
+  #console:empty { display: none; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  label.file {
+    display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px;
+    border-radius: 8px; background: #1b6fd4; color: #fff; cursor: pointer;
+    font-weight: 550; border: 1px solid #2b81e8;
+  }
+  label.file:hover { background: #2280ec; }
+  input[type=file] { display: none; }
+  .hint { color: #6c7787; font-size: 12px; }
+  kbd {
+    padding: 1px 5px; border-radius: 4px; border: 1px solid #2a3644;
+    background: #151c26; font: 11px ui-monospace, monospace;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Re<span>Flash</span></h1>
+  <p class="tag">clean-room C++20 SWF player · GPLv3 · WebAssembly</p>
+</header>
+
+<div id="frame"><canvas id="canvas" tabindex="0" width="550" height="400"></canvas></div>
+
+<div class="row">
+  <label class="file">
+    Open a .swf
+    <input id="picker" type="file" accept=".swf,application/x-shockwave-flash">
+  </label>
+  <span class="hint">click the canvas first so keys reach the movie ·
+    <kbd>space</kbd> pause · <kbd>→</kbd> step</span>
+</div>
+
+<div id="status">loading runtime…</div>
+<div id="progress" class="hint"></div>
+<div id="console"></div>
+
+<script>
+  // Emscripten hands us the canvas explicitly so SDL2 binds to it.
+  var Module = {
+    canvas: document.getElementById('canvas'),
+    arguments: [],
+    print: function (text) { log(text); },
+    printErr: function (text) { log(text); },
+    onAbort: function (what) { setStatus('runtime aborted: ' + what, true); },
+    onRuntimeInitialized: function () { boot(); },
+    locateFile: function (path) { return path; }
+  };
+
+  var statusEl = document.getElementById('status');
+  var consoleEl = document.getElementById('console');
+  var started = false;
+
+  function setStatus(text, isError) {
+    statusEl.textContent = text;
+    statusEl.className = isError ? 'error' : '';
+  }
+
+  function log(text) {
+    consoleEl.textContent += text + '\n';
+    consoleEl.scrollTop = consoleEl.scrollHeight;
+  }
+
+  // Starts the player on a path inside Emscripten's MEMFS. main() never
+  // returns (requestAnimationFrame owns the loop), so this runs once.
+  function start(path) {
+    if (started) {
+      return;
+    }
+    started = true;
+    setStatus('playing ' + path);
+    try {
+      Module.callMain([path]);
+    } catch (error) {
+      setStatus('could not start ' + path + ': ' + error, true);
+    }
+    Module.canvas.focus();
+  }
+
+  function boot() {
+    // ?movie=/hoshi1/stg_1.swf deep-links any file already in MEMFS.
+    var requested = new URLSearchParams(window.location.search).get('movie');
+    if (requested) {
+      try {
+        if (Module.FS.analyzePath(requested).exists) {
+          start(requested);
+          return;
+        }
+        log('no such movie: ' + requested);
+      } catch (error) { /* fall through to the defaults */ }
+    }
+    // Preloaded movies win: tools/build_wasm.sh --preload-file puts them here.
+    var candidates = ['/hoshi1/main.swf', '/game/main.swf', '/main.swf'];
+    for (var i = 0; i < candidates.length; ++i) {
+      try {
+        if (Module.FS.analyzePath(candidates[i]).exists) {
+          start(candidates[i]);
+          return;
+        }
+      } catch (error) { /* FS not ready for that path */ }
+    }
+    setStatus('choose a .swf file to play');
+  }
+
+  // Called from C++ (src/host/sdl_host.cpp) every tenth frame.
+  window.reflashProgress = function (framesAdvanced, currentFrame) {
+    document.getElementById('progress').textContent =
+      'frame ' + framesAdvanced + ' advanced · timeline at ' + currentFrame;
+  };
+
+  document.getElementById('picker').addEventListener('change', function (event) {
+    var file = event.target.files && event.target.files[0];
+    if (!file) {
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function () {
+      var name = '/picked/' + (file.name || 'movie.swf');
+      try {
+        Module.FS.mkdirTree('/picked');
+        Module.FS.writeFile(name, new Uint8Array(reader.result));
+      } catch (error) {
+        setStatus('could not stage the file: ' + error, true);
+        return;
+      }
+      if (started) {
+        setStatus('reload the page to play another movie', false);
+        return;
+      }
+      start(name);
+    };
+    reader.readAsArrayBuffer(file);
+  });
+</script>
+<script src="reflash.js"></script>
+</body>
+</html>

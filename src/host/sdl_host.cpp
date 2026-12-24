@@ -2,6 +2,10 @@
 
 #include <SDL.h>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -442,41 +446,74 @@ bool SdlHost::dumpFrame() {
   return ok;
 }
 
+void SdlHost::tick() {
+  SDL_Event event;
+  while (SDL_PollEvent(&event) != 0) {
+    handleEvent(&event);
+  }
+  if (quit_) {
+    return;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if (!paused_ || step_once_) {
+    const double delta_ms =
+        std::chrono::duration<double, std::milli>(now - last_frame_).count();
+    last_frame_ = now;
+    runtime_->advance(delta_ms);
+    step();
+    if (options_.max_frames != 0 && frames_advanced_ >= options_.max_frames) {
+      quit_ = true;
+    }
+    if (options_.loop && stage_->root().currentFrame() >= stage_->root().totalFrames()) {
+      stage_->root().gotoAndPlay(1);
+    }
+    updateTitle();
+  }
+  step_once_ = false;
+
+  present();
+
+#ifdef __EMSCRIPTEN__
+  // web/index.html shows this counter so the page can tell a stalled timeline
+  // from a movie that is simply stopped on a still frame.
+  if (frames_advanced_ % 10 == 0) {
+    EM_ASM({
+      if (typeof window !== 'undefined' && typeof window.reflashProgress === 'function') {
+        window.reflashProgress($0, $1);
+      }
+    }, static_cast<int>(frames_advanced_), static_cast<int>(stage_->root().currentFrame()));
+  }
+#endif
+}
+
 int SdlHost::run() {
   const double fps = options_.frame_rate > 0.0 ? options_.frame_rate
                                                : std::max(1.0, static_cast<double>(movie_->frame_rate));
   const auto frame_time = std::chrono::duration<double>(1.0 / fps);
-  auto next_frame = std::chrono::steady_clock::now();
-  auto last_frame = next_frame;
+  last_frame_ = std::chrono::steady_clock::now();
+  auto next_frame = last_frame_;
 
+#ifdef __EMSCRIPTEN__
+  // The browser owns the frame clock: requestAnimationFrame drives tick() and
+  // a blocking loop would freeze the page. `simulate_infinite_loop` unwinds the
+  // stack so main() never returns and the runtime stays alive.
+  emscripten_set_main_loop_arg(
+      [](void* self) {
+        auto* host = static_cast<SdlHost*>(self);
+        if (host->quit_) {
+          emscripten_cancel_main_loop();
+          return;
+        }
+        host->tick();
+      },
+      this, 0, 1);
+#else
   while (!quit_) {
-    SDL_Event event;
-    while (SDL_PollEvent(&event) != 0) {
-      handleEvent(&event);
-    }
+    tick();
     if (quit_) {
       break;
     }
-
-    const auto now = std::chrono::steady_clock::now();
-    if (!paused_ || step_once_) {
-      const double delta_ms =
-          std::chrono::duration<double, std::milli>(now - last_frame).count();
-      last_frame = now;
-      runtime_->advance(delta_ms);
-      step();
-      if (options_.max_frames != 0 && frames_advanced_ >= options_.max_frames) {
-        quit_ = true;
-      }
-      if (options_.loop && stage_->root().currentFrame() >= stage_->root().totalFrames()) {
-        stage_->root().gotoAndPlay(1);
-      }
-      updateTitle();
-    }
-    step_once_ = false;
-
-    present();
-
     next_frame += std::chrono::duration_cast<std::chrono::steady_clock::duration>(frame_time);
     const auto sleep_until = next_frame;
     if (std::chrono::steady_clock::now() < sleep_until) {
@@ -485,6 +522,7 @@ int SdlHost::run() {
       next_frame = std::chrono::steady_clock::now();
     }
   }
+#endif
 
   for (const auto& warning : runtime_->warnings()) {
     std::fprintf(stderr, "warning: %s\n", warning.c_str());

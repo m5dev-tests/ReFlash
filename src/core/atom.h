@@ -54,7 +54,9 @@ class Atom {
   /// Allocates the box on the default heap.
   static Atom makeDouble(double value);
 
-  static constexpr Atom makeObject(GCObject* object) {
+  /// Not constexpr: tagging a pointer needs a reinterpret_cast, which no
+  /// constant expression allows (clang rejects the declaration outright).
+  static Atom makeObject(GCObject* object) {
     return Atom(reinterpret_cast<std::uintptr_t>(object) | kObjectTag);
   }
 

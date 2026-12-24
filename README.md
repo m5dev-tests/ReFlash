@@ -28,6 +28,7 @@ src/media/       audio and video decoding
 src/host/        platform windowing, input, and timing
 tests/           unit tests (CTest)
 tools/           developer utilities
+web/             browser player page served next to the Wasm build
 ```
 
 ## Requirements
@@ -43,6 +44,22 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
+
+## Browser (WebAssembly) build
+
+The same player compiles to WebAssembly with Emscripten. SDL2, zlib, libpng,
+libjpeg and freetype come from Emscripten ports; liblzma and libmpg123 have no
+port, so ZWS and MP3 input are compiled out of the Wasm build only.
+
+```sh
+tools/build_wasm.sh --preload-file ./movies@/hoshi1
+python3 -m http.server 12000 --directory build-wasm
+```
+
+`--preload-file SRC[@DEST]` bakes movies into the virtual filesystem, so the
+page boots `/hoshi1/main.swf` on load; without it, use the file picker.
+`?movie=/path/in/memfs.swf` deep-links any preloaded movie. The page needs a
+web server (Wasm and `fetch` do not work from `file://`).
 
 ## License
 

@@ -2,7 +2,9 @@
 
 #include "swf/inflate.h"
 
+#if REFLASH_HAVE_LZMA
 #include <lzma.h>
+#endif
 #include <zlib.h>
 
 #include <algorithm>
@@ -20,6 +22,7 @@ std::uint32_t readLe32(const std::uint8_t* bytes) {
          (static_cast<std::uint32_t>(bytes[2]) << 16) | (static_cast<std::uint32_t>(bytes[3]) << 24);
 }
 
+#if REFLASH_HAVE_LZMA
 std::optional<std::vector<std::uint8_t>> inflateLzma(std::span<const std::uint8_t> input,
                                                     const std::uint8_t (&properties)[5],
                                                     std::size_t expected, std::string& error) {
@@ -65,6 +68,7 @@ std::optional<std::vector<std::uint8_t>> inflateLzma(std::span<const std::uint8_
   }
   return out;
 }
+#endif
 
 std::optional<std::vector<std::uint8_t>> readWholeFile(const std::filesystem::path& path,
                                                        std::string& error) {
@@ -150,6 +154,7 @@ std::optional<Reader> Reader::open(std::span<const std::uint8_t> bytes, Diagnost
       break;
     }
     case Compression::Lzma: {
+#if REFLASH_HAVE_LZMA
       if (bytes.size() < 17) {
         return report("ZWS file is shorter than its 17-byte header", bytes.size());
       }
@@ -170,6 +175,9 @@ std::optional<Reader> Reader::open(std::span<const std::uint8_t> bytes, Diagnost
       }
       reader.body_ = std::move(*body);
       break;
+#else
+      return report("ZWS movies need LZMA support, which this build omits", 0);
+#endif
     }
   }
 

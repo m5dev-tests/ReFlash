@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
@@ -63,8 +64,14 @@ class SdlHost {
   bool open(std::string* error);
 
   /// Runs the event/playback loop until the user quits or `max_frames` is hit.
-  /// Returns a process exit code.
+  /// Returns a process exit code. Under Emscripten this installs the browser
+  /// main loop and returns immediately.
   int run();
+
+  /// Runs one loop iteration: pump events, advance the timeline, present.
+  /// `run()` calls it in a blocking loop on desktop and from the browser's
+  /// requestAnimationFrame callback in Wasm builds.
+  void tick();
 
   /// Asks the loop to stop after the current frame.
   void requestQuit() { quit_ = true; }
@@ -118,6 +125,8 @@ class SdlHost {
   bool paused_{false};
   bool step_once_{false};
   bool dragging_{false};
+  /// Timestamp of the previous tick, for the frame delta handed to the runtime.
+  std::chrono::steady_clock::time_point last_frame_{};
   BackendSW backend_;
   std::size_t frames_advanced_{0};
 

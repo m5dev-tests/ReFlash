@@ -70,6 +70,8 @@ std::optional<Matrix> readMatrix(BitReader& bits) {
   }
   out.translate_x = *tx;
   out.translate_y = *ty;
+  // MATRIX records are byte aligned; the fields after them are byte fields.
+  bits.alignToByte();
   return out;
 }
 
@@ -107,6 +109,8 @@ std::optional<Cxform> readCxform(BitReader& bits, bool with_alpha) {
       *terms[i] = static_cast<float>(*raw);
     }
   }
+  // CXFORM records are byte aligned like every other bit-packed record.
+  bits.alignToByte();
   return out;
 }
 

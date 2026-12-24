@@ -230,6 +230,9 @@ class ShapeParser {
     const auto nbits = ub(5);
     out.translate_x = sb(nbits);
     out.translate_y = sb(nbits);
+    // MATRIX records are byte aligned (SWF v19, "The MATRIX record"): the
+    // gradient or bitmap payload that follows starts on a byte boundary.
+    bits_.alignToByte();
     return out;
   }
 

@@ -116,6 +116,7 @@ class TagParser {
     const unsigned translate_bits = ub(5);
     matrix.translate_x = sb(translate_bits);
     matrix.translate_y = sb(translate_bits);
+    bits_.alignToByte();
     return matrix;
   }
 

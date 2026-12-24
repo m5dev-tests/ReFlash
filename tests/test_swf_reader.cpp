@@ -645,6 +645,67 @@ void testContainers() {
   }
 }
 
+/// DefineShape3 whose radial-gradient MATRIX ends mid-byte (74 bits). MATRIX
+/// records are byte aligned, so the gradient header starts on the next byte.
+std::vector<std::uint8_t> buildGradientShape() {
+  BitWriter writer;
+  writer.u16(11);
+  writer.rect(swf::Rect{0, 2000, 0, 2000});
+
+  writer.u8(1);  // FillStyleCount
+  writer.u8(static_cast<std::uint8_t>(swf::FillType::RadialGradient));
+  writer.ub(1, 1);     // HasScale
+  writer.ub(5, 17);    // ScaleBits
+  writer.sb(17, 32768);  // 0.5
+  writer.sb(17, 32768);  // 0.5
+  writer.ub(1, 0);     // HasRotate
+  writer.ub(5, 14);    // TranslateBits
+  writer.sb(14, 5560);
+  writer.sb(14, 992);
+  writer.align();      // 6 bits of padding: the reader has to skip them
+
+  writer.ub(2, 0);  // GradientSpread::Pad
+  writer.ub(2, 0);  // GradientInterpolation::Rgb
+  writer.ub(4, 2);  // GradientRecordCount
+  writer.u8(0);
+  writer.rgba(swf::Rgba{0x00, 0x00, 0xFF, 0xFF});
+  writer.u8(255);
+  writer.rgba(swf::Rgba{0xFF, 0xFF, 0xFF, 0xFF});
+
+  writer.u8(0);     // LineStyleCount
+  writer.ub(4, 1);  // NumFillBits
+  writer.ub(4, 0);  // NumLineBits
+
+  // StyleChangeRecord: move to the origin with FillStyle0 = 1.
+  writer.ub(1, 0);   // TypeFlag
+  writer.ub(1, 0);   // StateNewStyles
+  writer.ub(1, 0);   // StateLineStyle
+  writer.ub(1, 0);   // StateFillStyle1
+  writer.ub(1, 1);   // StateFillStyle0
+  writer.ub(1, 1);   // StateMoveTo
+  writer.ub(5, 12);
+  writer.sb(12, 0);
+  writer.sb(12, 0);
+  writer.ub(1, 1);   // FillStyle0
+
+  const auto edge = [&writer](std::int32_t dx, std::int32_t dy) {
+    writer.ub(1, 1);   // TypeFlag
+    writer.ub(1, 1);   // StraightFlag
+    writer.ub(4, 8);   // NumBits field
+    writer.ub(1, 1);   // GeneralLineFlag
+    writer.sb(10, dx);
+    writer.sb(10, dy);
+  };
+  edge(2000, 0);
+  edge(0, 2000);
+  edge(-2000, 0);
+
+  writer.ub(1, 0);  // EndShapeRecord
+  writer.ub(5, 0);
+  writer.align();
+  return writer.data();
+}
+
 /// DefineMorphShape with one solid morph fill and a square start/end outline.
 ///
 /// The `Offset` field counts from the end of the header to the end shape's bit
@@ -769,6 +830,38 @@ void testShape3() {
   }
 }
 
+void testGradientShapeMatrixAlignment() {
+  const auto payload = buildGradientShape();
+  swf::Diagnostic diagnostic;
+  const auto shape = swf::parseShape(payload, swf::TagCode::DefineShape3, &diagnostic);
+  CHECK(shape.has_value());
+  if (!shape) {
+    std::fprintf(stderr, "  %s\n", diagnostic.message.c_str());
+    return;
+  }
+
+  CHECK(shape->fill_styles.size() == 1);
+  const auto& fill = shape->fill_styles[0];
+  CHECK(fill.type == swf::FillType::RadialGradient);
+  CHECK(fill.gradient_matrix.scale_x == 0.5f);
+  CHECK(fill.gradient_matrix.scale_y == 0.5f);
+  CHECK(fill.gradient_matrix.translate_x == 5560);
+  CHECK(fill.gradient_matrix.translate_y == 992);
+
+  // The gradient header only lines up if the 74-bit matrix was padded.
+  CHECK(fill.gradient.records.size() == 2);
+  if (fill.gradient.records.size() == 2) {
+    CHECK(fill.gradient.records[0].ratio == 0);
+    CHECK(fill.gradient.records[0].color == (swf::Rgba{0x00, 0x00, 0xFF, 0xFF}));
+    CHECK(fill.gradient.records[1].ratio == 255);
+    CHECK(fill.gradient.records[1].color == (swf::Rgba{0xFF, 0xFF, 0xFF, 0xFF}));
+  }
+  CHECK(shape->line_styles.empty());
+
+  CHECK(shape->records.size() == 4);
+  CHECK(shape->straightEdgeCount() == 3);
+}
+
 void testMorphShape() {
   const auto payload = buildMorphShape();
   swf::Diagnostic diagnostic;
@@ -855,6 +948,7 @@ int main() {
   testContainers();
   testShape3();
   testShape4();
+  testGradientShapeMatrixAlignment();
   testMorphShape();
 
   if (g_failures != 0) {
