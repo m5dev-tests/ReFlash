@@ -4,7 +4,6 @@
 #include <functional>
 #include <fstream>
 #include <cmath>
-#include <cstdlib>
 #include <string>
 #include <utility>
 
@@ -33,7 +32,6 @@ std::vector<std::string> splitPath(std::string_view path) {
   }
   return parts;
 }
-
 
 
 constexpr double kRadiansPerDegree = 3.14159265358979323846 / 180.0;
@@ -1359,12 +1357,14 @@ bool Runtime::loadMovieInto(DisplayObject& clip, std::string_view url) {
   for (const auto& actions : loaded->definition.init_actions) {
     (void)runScript(*target, actions);
   }
+  loaded->byte_size = bytes->size();
   // Hooks first: adoptTimeline enters frame 1, which must already dispatch to
   // this movie's place and frame-script sinks.
   installHooksOn(*target);
   target->adoptTimeline(loaded->definition.characters, &loaded->definition.frames,
                         loaded->definition.frame_count, &loaded->definition.frame_labels);
   clip_movies_[target] = &loaded->definition;
+  clip_bytes_[target] = loaded->byte_size;
   // DoInitAction blocks of sprites are handled by dispatchPlacement, which uses
   // the clip's own dictionary from here on.
   loaded_movies_.push_back(std::move(loaded));
@@ -1385,6 +1385,7 @@ bool Runtime::loadMovieIntoLevel(std::string_view url, int level) {
     clip->setDepth(static_cast<std::uint16_t>(16384 + std::min(level, 100)));
     clip->setPlaceHook(stage_->placeHookRef());
     clip->setFrameScriptHook(this);
+    clip->markScriptCreated();
     target = root_->addChild(std::move(clip));
   }
   return loadMovieInto(*target, url);
@@ -1394,6 +1395,7 @@ void Runtime::unloadMovie(DisplayObject& clip) {
   if (auto* target = dynamic_cast<MovieClipObject*>(&clip)) {
     target->unloadTimeline();
     movie_roots_.erase(target);
+    clip_bytes_.erase(target);
   }
 }
 
@@ -1722,10 +1724,12 @@ Atom Runtime::clipMethod(DisplayObject& clip, std::string_view name) {
     });
   }
   if (name == "getBytesLoaded" || name == "getBytesTotal") {
-    return bind(std::string{name}, [target](Runtime&, Atom, std::span<const Atom>) {
-      const auto* movie_clip = dynamic_cast<const MovieClipObject*>(target);
-      const auto frames = movie_clip != nullptr ? movie_clip->loadedFrames() : 0;
-      return Atom::makeInt(static_cast<std::int32_t>(frames));
+    return bind(std::string{name}, [this, target](Runtime&, Atom, std::span<const Atom>) {
+      // Bytes, not frames: hoshi1 gates its stage transition on
+      // getBytesLoaded() >= getBytesTotal(), so frame counts stall it.
+      const auto found = clip_bytes_.find(target);
+      const std::size_t bytes = found != clip_bytes_.end() ? found->second : movie_bytes_;
+      return Atom::makeInt(static_cast<std::int32_t>(bytes));
     });
   }
   if (name == "hitTest") {
@@ -1777,10 +1781,9 @@ Atom Runtime::clipMethod(DisplayObject& clip, std::string_view name) {
 void Runtime::onFrameActions(MovieClipObject& clip, const swf::TimelineFrame& frame) {
   playFrameSounds(clip, frame);
   runFrameActions(clip, frame);
-  // The frame's own script may have rebuilt the timeline and destroyed `clip`.
-  if (!isDisplayObjectAlive(&clip)) {
-    return;
-  }
+}
+
+void Runtime::onEnterFrameTick(MovieClipObject& clip) {
   // A handler may unload clips, so tick a copy rather than the live vector.
   const std::vector<DisplayObject*> listeners = clip.frameListeners();
   for (DisplayObject* listener : listeners) {
@@ -1977,14 +1980,26 @@ Atom Runtime::attachMovie(DisplayObject& parent, std::string_view export_name,
   }
 
   auto clip = std::make_unique<MovieClipObject>(character_id, *dictionary, *sprite);
-  clip->setName(std::move(instance_name));
+  clip->setName(std::string{instance_name});
   clip->setDepth(static_cast<std::uint16_t>(std::clamp<std::int32_t>(depth, 1, 16384)));
   clip->setPlaceHook(stage_->placeHookRef());
-  // Frame 1 is placed before the frame-script hook exists, so its DoAction
-  // blocks run exactly once, from startTimeline below (as at movie startup).
-  clip->enterFrame(1);
+  clip->markScriptCreated();
   DisplayObject* raw = container->addChild(std::move(clip));
-  startTimeline(*raw);
+  // Go through the same placement path as a timeline instance: it installs the
+  // frame-script hook, so the attached clip's later frames, DoAction blocks and
+  // onEnterFrame handlers tick like any other clip.
+  swf::PlaceObjectTag place;
+  place.depth = raw->depth();
+  place.character_id = character_id;
+  place.has_character = true;
+  const PlaceHook* hook = stage_->placeHookRef();
+  if (hook != nullptr && *hook) {
+    (*hook)(*raw, place);
+    if (!isDisplayObjectAlive(raw)) {
+      return Atom::undefined();
+    }
+  }
+  static_cast<MovieClipObject*>(raw)->enterFrame(1);
   return clipValue(*raw);
 }
 
@@ -2000,6 +2015,7 @@ Atom Runtime::createEmptyMovieClip(DisplayObject& parent, std::string name, std:
   clip->setDepth(static_cast<std::uint16_t>(std::clamp<std::int32_t>(depth, 1, 16384)));
   clip->setFrameScriptHook(this);
   clip->setPlaceHook(stage_->placeHookRef());
+  clip->markScriptCreated();
   return clipValue(*container->addChild(std::move(clip)));
 }
 
@@ -2008,7 +2024,7 @@ void Runtime::removeMovieClip(DisplayObject& clip) {
   if (parent == nullptr || !parent->isContainer()) {
     return;
   }
-  if (parent == root_) {
+  if (parent == root_ && !clip.isScriptCreated()) {
     warn("removeMovieClip: cannot remove a timeline-placed clip");
     return;
   }
@@ -2026,6 +2042,7 @@ void Runtime::forgetObject(DisplayObject& object) {
       forgetObject(*child);
     }
   }
+  clip_bytes_.erase(&object);
   const auto found = clip_objects_.find(&object);
   if (found != clip_objects_.end()) {
     if (found->second != nullptr) {

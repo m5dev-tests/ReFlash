@@ -626,6 +626,12 @@ void MovieClipObject::advanceFrame() {
       }
     }
   }
+  if (frame_script_ != nullptr) {
+    frame_script_->onEnterFrameTick(*this);
+    if (!isDisplayObjectAlive(this)) {
+      return;
+    }
+  }
   advanceChildren();
 }
 

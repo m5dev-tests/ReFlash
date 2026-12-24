@@ -121,6 +121,9 @@ endif()
 add_executable(swfdump tools/swfdump.cpp)
 target_link_libraries(swfdump PRIVATE reflash_core reflash_warnings)
 
+add_executable(probe tools/probe.cpp)
+target_link_libraries(probe PRIVATE reflash_core reflash_warnings)
+
 add_executable(swfrender tools/swfrender.cpp)
 target_link_libraries(swfrender PRIVATE reflash_core reflash_warnings)
 

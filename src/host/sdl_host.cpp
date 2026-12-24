@@ -122,6 +122,7 @@ bool SdlHost::open(std::string* error) {
   runtime_->setMovieIdentity(options_.movie.string());
   // Relative loadMovie/loadVariables paths resolve against the movie's folder.
   runtime_->setMovieBase(options_.movie.parent_path());
+  runtime_->setMovieBytes(bytes_.size());
   runtime_->setAudioMixer(&mixer_);
   if (options_.trace) {
     runtime_->setTraceSink([](std::string_view line) {

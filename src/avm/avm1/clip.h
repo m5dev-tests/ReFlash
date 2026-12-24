@@ -85,6 +85,7 @@ class Runtime : public FrameScriptSink {
   /// FrameScriptSink: runs a clip's DoAction blocks when its playhead enters a
   /// frame, and ticks the enterFrame handlers of its children.
   void onFrameActions(MovieClipObject& clip, const swf::TimelineFrame& frame) override;
+  void onEnterFrameTick(MovieClipObject& clip) override;
 
   /// Fires `onClipEvent(load)`/`initialize` handlers for a freshly placed object.
   void dispatchPlacement(DisplayObject& object, const swf::PlaceObjectTag& place);
@@ -206,6 +207,9 @@ class Runtime : public FrameScriptSink {
 
   /// Directory relative URLs resolve against (defaults to the movie's own).
   void setMovieBase(std::filesystem::path base);
+  /// Byte size of the main movie, reported by getBytesTotal/getBytesLoaded.
+  void setMovieBytes(std::size_t bytes) { movie_bytes_ = bytes; }
+  std::size_t movieBytes() const noexcept { return movie_bytes_; }
   const std::filesystem::path& movieBase() const noexcept { return movie_base_; }
 
   /// Resolves `url` against the movie base (absolute paths and file:/http:
@@ -393,11 +397,17 @@ class Runtime : public FrameScriptSink {
   struct LoadedMovie {
     std::string identity;
     MovieDefinition definition;
+    std::size_t byte_size{0};
   };
 
   std::vector<std::unique_ptr<LoadedMovie>> loaded_movies_;
   /// Movie that owns each loaded-movie root (the main movie is not stored here).
   std::unordered_map<const DisplayObject*, const MovieDefinition*> clip_movies_;
+  /// Byte size of the movie loaded into each clip; getBytesLoaded and
+  /// getBytesTotal report bytes, not frames. A load is synchronous and
+  /// complete here, so both report the same size.
+  std::unordered_map<const DisplayObject*, std::size_t> clip_bytes_;
+  std::size_t movie_bytes_{0};
 
   audio::AudioMixer* mixer_{nullptr};
   std::vector<std::shared_ptr<SoundHandle>> sound_handles_;

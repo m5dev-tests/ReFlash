@@ -617,6 +617,156 @@ void testScriptOnEnterFrameTicks() {
   CHECK(count.toNumber() == 1.0);
 }
 
+void testScriptOnEnterFrameTicksWhenStopped() {
+  // stop(); this.onEnterFrame = function () { count = 1; };
+  // The hoshi1 select screen parks the root at frame 20 and waits on an
+  // onEnterFrame handler: a stopped clip must still tick it.
+  std::vector<std::uint8_t> body = actionPushStrings({"count"});
+  appendTags(body, actionPushInts({1}));
+  appendTags(body, actionSimple(0x1D));  // SetVariable
+
+  const auto body_size = static_cast<std::uint16_t>(body.size());
+  std::vector<std::uint8_t> actions = actionPushStrings({"this"});
+  appendTags(actions, actionSimple(0x1C));  // GetVariable
+  appendTags(actions, actionPushStrings({"onEnterFrame"}));
+  appendTags(actions, actionWithPayload(0x8E, {0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+                                               static_cast<std::uint8_t>(body_size & 0xFF),
+                                               static_cast<std::uint8_t>(body_size >> 8)}));
+  appendTags(actions, body);
+  appendTags(actions, actionSimple(0x4F));  // SetMember
+  appendTags(actions, actionSimple(0x07));  // Stop
+
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 2, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  auto& root = fixture.stage->root();
+  root.rebuild();
+  runtime.runFrameActions(root, fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(!root.isPlaying());
+  CHECK(runtime.getVariable("count", {}, runtime.clipValue(root)).isUndefined());
+
+  for (int tick = 0; tick < 2; ++tick) {
+    fixture.stage->advanceFrame();
+    CHECK(root.currentFrame() == 1);
+  }
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(runtime.getVariable("count", {}, runtime.clipValue(root)).toNumber() == 1.0);
+}
+
+void testAttachedClipTicksAndRunsLaterFrames() {
+  // attachMovie("sym", "inst", 3) must behave like a timeline instance: its
+  // later frames' actions run and its onEnterFrame handlers tick. hoshi1 parks
+  // the loading screen on an attached clip's handler, so without the hook the
+  // player never leaves the select screen.
+  // Sprite frame 1: count = count + 1; stop(); frame 2: done = 1;
+  std::vector<std::uint8_t> frame_one = actionPushStrings({"count"});
+  appendTags(frame_one, actionPushInts({1}));
+  appendTags(frame_one, actionSimple(0x1D));  // SetVariable
+  appendTags(frame_one, actionSimple(0x07));  // Stop
+
+  std::vector<std::uint8_t> sprite_tags = tagDoAction(frame_one);
+  appendTags(sprite_tags, tagShowFrame());
+  std::vector<std::uint8_t> frame_two = actionPushStrings({"done"});
+  appendTags(frame_two, actionPushInts({1}));
+  appendTags(frame_two, actionSimple(0x1D));  // SetVariable
+  appendTags(sprite_tags, tagDoAction(frame_two));
+  appendTags(sprite_tags, tagShowFrame());
+
+  auto tags = tagDefineSprite(7, 2, sprite_tags);
+  appendTags(tags, tagExportAssets({{7, "sym"}}));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 100, 100}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  auto& root = fixture.stage->root();
+  root.rebuild();
+  runtime.runFrameActions(root, fixture.movie->frames[0]);
+
+  const auto attached = runtime.attachMovie(root, "sym", "inst", 3);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(attached.isObject());
+  auto* clip = dynamic_cast<reflash::MovieClipObject*>(runtime.resolveClip(attached));
+  CHECK(clip != nullptr);
+  if (clip == nullptr) {
+    return;
+  }
+  CHECK(clip->totalFrames() == 2);
+  // Frame 1 ran while the clip was attached.
+  CHECK(runtime.getVariable("count", {}, attached).toNumber() == 1.0);
+  CHECK(clip->frameScriptHook() != nullptr);
+
+  // A stopped attached clip still ticks; play() lets it reach frame 2, whose
+  // actions only run because the frame-script hook was installed.
+  fixture.stage->advanceFrame();
+  CHECK(clip->currentFrame() == 1);
+  clip->play();
+  fixture.stage->advanceFrame();
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(clip->currentFrame() == 2);
+  CHECK(runtime.getVariable("done", {}, attached).toNumber() == 1.0);
+}
+
+void testScriptCreatedClipCanBeRemovedAtRootDepth() {
+  // hoshi1's loading screen only advances once _root.mc_load.removeMovieClip()
+  // succeeds, and mc_load was created by attachMovie at root level. Script
+  // instances must stay removable there; timeline instances must not.
+  auto tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{9, 9, 9, 255});
+  auto place_spec = PlaceSpec{};
+  place_spec.depth = 1;
+  place_spec.character_id = 2;
+  appendTags(tags, tagPlaceObject2(place_spec));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  auto& root = fixture.stage->root();
+  root.rebuild();
+  runtime.runFrameActions(root, fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+
+  const auto created = runtime.createEmptyMovieClip(root, "tmp", 5);
+  auto* instance = dynamic_cast<reflash::MovieClipObject*>(runtime.resolveClip(created));
+  CHECK(instance != nullptr);
+  if (instance == nullptr) {
+    return;
+  }
+  CHECK(instance->isScriptCreated());
+  runtime.removeMovieClip(*instance);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(root.childAtDepth(5) == nullptr);
+
+  auto* timeline = root.childAtDepth(1);
+  CHECK(timeline != nullptr);
+  if (timeline != nullptr) {
+    CHECK(!timeline->isScriptCreated());
+    runtime.removeMovieClip(*timeline);
+    CHECK(root.childAtDepth(1) == timeline);
+    CHECK(!runtime.warnings().empty());
+  }
+}
+
 void testSetVariablePutsValueOnTop() {
   // `so = SharedObject.getLocal("save"); so.data.hits = 1; trace(so.data.hits)`
   // The Flash compiler pushes the assignment target first and lets the call
@@ -838,6 +988,39 @@ void testGetTimerCountsMovieTime() {
   }
 }
 
+void testByteSizeGettersReportBytes() {
+  // hoshi1's loader only leaves the select screen once
+  // mc_stg.getBytesLoaded() equals mc_stg.getBytesTotal(), and both used to
+  // report frame counts. A load is synchronous here, so the sizes match.
+  std::vector<std::uint8_t> actions;
+  for (const char* getter : {"getBytesTotal", "getBytesLoaded"}) {
+    appendTags(actions, actionPushInts({0}));             // no arguments
+    appendTags(actions, actionPushStrings({"_root"}));
+    appendTags(actions, actionSimple(0x1C));             // GetVariable
+    appendTags(actions, actionPushStrings({getter}));
+    appendTags(actions, actionSimple(0x52));             // CallMethod
+    appendTags(actions, actionSimple(0x26));             // Trace
+  }
+
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.setMovieBytes(4096);
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(runtime.traceLog().size() == 2);
+  if (runtime.traceLog().size() == 2) {
+    CHECK(runtime.traceLog()[0] == "4096");
+    CHECK(runtime.traceLog()[1] == "4096");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -857,9 +1040,13 @@ int main() {
   testRuntimeVariableBoundText();
   testSelfReferencingGotoDoesNotRecurse();
   testScriptOnEnterFrameTicks();
+  testScriptOnEnterFrameTicksWhenStopped();
+  testAttachedClipTicksAndRunsLaterFrames();
+  testScriptCreatedClipCanBeRemovedAtRootDepth();
   testSetVariablePutsValueOnTop();
   testRuntimeTargetResolution();
   testGetTimerCountsMovieTime();
+  testByteSizeGettersReportBytes();
 
   if (g_failures == 0) {
     std::printf("avm1: all checks passed\n");

@@ -193,6 +193,12 @@ class DisplayObject {
   void markFresh() noexcept { fresh_ = true; }
   void clearFresh() noexcept { fresh_ = false; }
 
+  /// True for clips a script created (attachMovie, createEmptyMovieClip,
+  /// duplicateMovieClip, loadMovie into a level). Only those can be removed
+  /// with removeMovieClip; timeline instances survive it.
+  bool isScriptCreated() const noexcept { return script_created_; }
+  void markScriptCreated() noexcept { script_created_ = true; }
+
  protected:
   friend class DisplayObjectContainer;
 
@@ -205,6 +211,7 @@ class DisplayObject {
   bool visible_{true};
   std::uint16_t clip_depth_{0};
   bool fresh_{false};
+  bool script_created_{false};
   DisplayObject* parent_{nullptr};
   const DetachHook* detach_hook_{nullptr};
   const CharacterDictionary* dictionary_{nullptr};
@@ -459,6 +466,10 @@ class FrameScriptSink {
  public:
   virtual ~FrameScriptSink() = default;
   virtual void onFrameActions(MovieClipObject& clip, const swf::TimelineFrame& frame) = 0;
+  /// Runs once per tick, whether or not the clip's timeline is playing: Flash
+  /// calls `onEnterFrame` handlers and `on(enterFrame)` blocks on a stopped
+  /// clip too.
+  virtual void onEnterFrameTick(MovieClipObject& clip) = 0;
 };
 
 /// A sprite instance (or the root movie): owns a playhead over its own frames.
