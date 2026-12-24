@@ -94,6 +94,13 @@
     consoleEl.scrollTop = consoleEl.scrollHeight;
   }
 
+  // Extra CLI arguments, e.g. ?args=--record-wav,/tmp/out.wav — handy for
+  // reproducing a desktop command line in the browser.
+  function extraArgs() {
+    var raw = new URLSearchParams(window.location.search).get('args');
+    return raw ? raw.split(',') : [];
+  }
+
   // Starts the player on a path inside Emscripten's MEMFS. main() never
   // returns (requestAnimationFrame owns the loop), so this runs once.
   function start(path) {
@@ -103,7 +110,7 @@
     started = true;
     setStatus('playing ' + path);
     try {
-      Module.callMain([path]);
+      Module.callMain([path].concat(extraArgs()));
     } catch (error) {
       setStatus('could not start ' + path + ': ' + error, true);
     }

@@ -110,17 +110,18 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // The browser main loop unwinds the C stack so main() never returns, which
-  // would destroy a stack-allocated host mid-frame; keep it alive on the heap.
   auto host = std::make_unique<reflash::host::SdlHost>(options);
   std::string error;
   if (!host->open(&error)) {
     std::fprintf(stderr, "reflash: %s\n", error.c_str());
     return 1;
   }
-  if (host->run() != 0) {
-    return 1;
-  }
+  const int status = host->run();
+#ifdef __EMSCRIPTEN__
+  // The browser main loop unwinds the C stack so main() never returns, which
+  // would destroy the host mid-frame; keep it alive on the heap. On desktop the
+  // host is destroyed here so the WAV recorder writes its final header.
   host.release();
-  return 0;
+#endif
+  return status;
 }

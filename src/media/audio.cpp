@@ -9,6 +9,12 @@
 
 #if defined(REFLASH_HAVE_MPG123)
 #include <mpg123.h>
+#else
+// Fallback for targets without libmpg123 (notably Emscripten): every sound in
+// a Flash movie is usually MP3, so a player without a decoder is silent.
+#define MINIMP3_IMPLEMENTATION
+#define MINIMP3_NO_SIMD
+#include "media/third_party/minimp3.h"
 #endif
 
 namespace reflash::audio {
@@ -82,14 +88,6 @@ int16_t clamp16(int value) {
 }
 
 }  // namespace
-
-bool hasMp3Support() {
-#if defined(REFLASH_HAVE_MPG123)
-  return true;
-#else
-  return false;
-#endif
-}
 
 std::vector<std::int16_t> decodeAdpcm(std::span<const std::uint8_t> data, int bits, int channels,
                                       std::size_t sample_count, std::size_t* consumed) {
@@ -322,9 +320,44 @@ DecodeResult decodeMp3(std::span<const std::uint8_t> data, int seek_samples) {
   result.sound.samples = std::move(decoded);
   return result;
 #else
-  (void)data;
-  (void)seek_samples;
-  result.error = "MP3 support not built (libmpg123 missing)";
+  mp3dec_t decoder;
+  mp3dec_init(&decoder);
+  std::vector<std::int16_t> pcm;
+  std::size_t offset = 0;
+  int channels = 1;
+  int rate = static_cast<int>(kSampleRate);
+  while (offset < data.size()) {
+    mp3d_sample_t frame[MINIMP3_MAX_SAMPLES_PER_FRAME];
+    mp3dec_frame_info_t info{};
+    const int samples = mp3dec_decode_frame(
+        &decoder, data.data() + offset, static_cast<int>(data.size() - offset), frame, &info);
+    if (info.frame_bytes <= 0) {
+      break;
+    }
+    offset += static_cast<std::size_t>(info.frame_bytes);
+    if (samples <= 0) {
+      // Resynchronised over a tag or a corrupt frame; keep looking.
+      continue;
+    }
+    channels = info.channels > 0 ? info.channels : 1;
+    rate = info.hz > 0 ? info.hz : rate;
+    pcm.insert(pcm.end(), frame, frame + static_cast<std::size_t>(samples) * channels);
+  }
+  if (pcm.empty()) {
+    result.error = "no MP3 frames";
+    return result;
+  }
+  result.sound.samples = resampleTo44100(pcm, channels, rate);
+  if (result.sound.samples.empty()) {
+    result.error = "MP3 resample produced nothing";
+    return result;
+  }
+  const std::size_t skip =
+      static_cast<std::size_t>(std::max(seek_samples, 0)) * kChannels;
+  if (skip < result.sound.samples.size()) {
+    result.sound.samples.erase(result.sound.samples.begin(),
+                               result.sound.samples.begin() + static_cast<std::ptrdiff_t>(skip));
+  }
   return result;
 #endif
 }

@@ -583,7 +583,44 @@ void testTransformAndColorComposition() {
   stage.releaseTextures(backend);
 }
 
-// 5. SymbolClass + DoABC2: the script stops the root and jumps to a label.
+// 5. Pixel scale zooms the stage exactly once. A second application would put
+//    the square at 4x, which is what "everything squashed into the top-left
+//    corner" looked like at scales below 1.
+void testPixelScale() {
+  auto tags = reflash::test::tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, toSwfColor(kWhite));
+  PlaceSpec square;
+  square.depth = 1;
+  square.character_id = 2;
+  square.matrix = translateTwips(400, 400);  // 20 px
+  reflash::test::appendTags(tags, reflash::test::tagPlaceObject2(square));
+  reflash::test::appendTags(tags, reflash::test::tagShowFrame());
+
+  const auto bytes = reflash::test::buildMovie(swf::Rect{0, 3200, 0, 3200}, 24.0f, 1, tags);
+  Loaded loaded;
+  if (!loadMovie(bytes, loaded)) {
+    return;
+  }
+  Stage stage(*loaded.movie);
+  // Transparent background so "nothing drawn" is visible as alpha 0.
+  stage.setBackgroundColor(reflash::kTransparent);
+  reflash::BackendSW backend;
+  stage.render(backend);
+  // 1:1: the 100 px square sits at [20, 120).
+  CHECK(near(stage.surface().getPixel(60, 60).a, 255, 2));
+  CHECK(stage.surface().getPixel(150, 150).a == 0);
+
+  stage.setPixelScale(2.0f);
+  CHECK(stage.surface().width() == 320 && stage.surface().height() == 320);
+  stage.render(backend);
+  // 2x: [40, 240) — inside stays inside, and past the 2x edge stays empty.
+  CHECK(near(stage.surface().getPixel(60, 60).a, 255, 2));
+  CHECK(near(stage.surface().getPixel(200, 200).a, 255, 2));
+  CHECK(stage.surface().getPixel(250, 250).a == 0);
+  CHECK(stage.surface().getPixel(30, 30).a == 0);
+  stage.releaseTextures(backend);
+}
+
+// 6. SymbolClass + DoABC2: the script stops the root and jumps to a label.
 void testSymbolClassScript() {
   auto tags = reflash::test::tagSetBackground({0, 0, 0});
   reflash::test::appendTags(tags,
@@ -720,6 +757,7 @@ int main() {
   testDepthOrderingAndReplacement();
   testSpriteTimelineControls();
   testTransformAndColorComposition();
+  testPixelScale();
   testSymbolClassScript();
 
   if (g_failures != 0) {

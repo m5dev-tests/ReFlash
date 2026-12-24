@@ -13,8 +13,9 @@
 #   --out build-wasm                     output directory (default: build-wasm)
 #
 # Everything else is handed to CMake. Dependencies come from Emscripten ports
-# (SDL2, zlib, libpng, libjpeg, freetype); liblzma and libmpg123 have no port,
-# so ZWS and MP3 input are compiled out of the Wasm build only.
+# (SDL2, zlib, libpng, libjpeg, freetype); liblzma has no port, so ZWS input is
+# compiled out of the Wasm build only. MP3 uses the bundled minimp3 decoder
+# here, since libmpg123 has no port either.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

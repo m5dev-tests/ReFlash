@@ -5,8 +5,11 @@
 //
 // Commands: `tN` ticks N times (33 ms each), `move:X,Y`, `down:`, `up:`,
 // `click:X,Y` (move, press, release, then one tick), `frame` prints the root
-// frame, `tree` dumps the display list, `shot:FILE.ppm` writes the surface,
-// `scan` brute-forces screen hotspots, `end` prints the final root frame.
+// frame, `tree` dumps the display list, `drawitems` dumps every drawn object
+// with its matrices and stage quad, `shot:FILE.ppm` writes the surface,
+// `scan` brute-forces screen hotspots, `wav:FILE` starts mixing audio into a
+// WAV, `warnings` prints the runtime's ActionScript warnings, `end` prints the
+// final root frame.
 
 #include <cctype>
 #include <cmath>
@@ -17,12 +20,110 @@
 #include <string>
 
 #include "avm/avm1/clip.h"
+#include "media/audio.h"
 #include "render/displaylist.h"
 #include "render/sw/backend_sw.h"
 #include "swf/reader.h"
 
 using namespace reflash;
 using namespace reflash::avm1;
+
+namespace {
+
+constexpr float kTwip = 1.0f / 20.0f;
+
+struct InkBounds {
+  float x0{0.0f};
+  float y0{0.0f};
+  float x1{0.0f};
+  float y1{0.0f};
+};
+
+/// One line per drawn object: character, name, the quad it covers on stage.
+void dumpDrawItems(Stage& stage, Backend& backend) {
+  const auto& characters = stage.movie().characters;
+  const Mat2D zoom = Mat2D::scaling(stage.scale(), stage.scale());
+  int drawn = 0;
+
+  std::function<void(reflash::DisplayObject&, const Mat2D&, int)> walk =
+      [&](reflash::DisplayObject& node, const Mat2D& parent, int indent) {
+        if (!node.visible()) {
+          return;
+        }
+        const Mat2D world = parent * node.transform();
+        const Mat2D placed = zoom * world;
+        std::string label(indent * 2, ' ');
+        label += node.name().empty() ? "<anon>" : node.name();
+        const char* kind = node.isShape()      ? "shape"
+                           : node.isText()     ? "text"
+                           : node.isBitmap()   ? "bitmap"
+                           : node.isMovieClip() ? "clip"
+                                                : "container";
+        // Local ink bounds in stage pixels, plus the unit square the draw item
+        // maps to those bounds (that product is the emitted quad).
+        std::optional<InkBounds> bounds;
+        if (node.isShape()) {
+          if (const auto* raster =
+                  static_cast<reflash::ShapeObject&>(node).raster(stage.scale(), &characters);
+              raster != nullptr && !raster->surface.empty()) {
+            bounds = InkBounds{static_cast<float>(raster->bounds.xmin) * kTwip,
+                                static_cast<float>(raster->bounds.ymin) * kTwip,
+                                static_cast<float>(raster->bounds.xmax) * kTwip,
+                                static_cast<float>(raster->bounds.ymax) * kTwip};
+          }
+        } else if (node.isText()) {
+          if (const auto* text = static_cast<reflash::TextDisplayObject&>(node).textRender(
+                  stage.scale(), characters);
+              text != nullptr && !text->surface.empty()) {
+            bounds = InkBounds{static_cast<float>(text->bounds.xmin) * kTwip,
+                                static_cast<float>(text->bounds.ymin) * kTwip,
+                                static_cast<float>(text->bounds.xmax) * kTwip,
+                                static_cast<float>(text->bounds.ymax) * kTwip};
+          }
+        } else if (node.isBitmap()) {
+          if (const auto* bitmap = static_cast<reflash::BitmapObject&>(node).bitmap();
+              bitmap != nullptr && !bitmap->empty()) {
+            bounds = InkBounds{0.0f, 0.0f, static_cast<float>(bitmap->width()),
+                                static_cast<float>(bitmap->height())};
+          }
+        }
+        const Mat2D& m = node.transform();
+        if (bounds.has_value()) {
+          const Vec2 p0 = placed.apply(Vec2{bounds->x0, bounds->y0});
+          const Vec2 p1 = placed.apply(Vec2{bounds->x1, bounds->y0});
+          const Vec2 p2 = placed.apply(Vec2{bounds->x1, bounds->y1});
+          const Vec2 p3 = placed.apply(Vec2{bounds->x0, bounds->y1});
+          std::printf(
+              "%s %s id=%u d=%u local=(%.2f,%.2f)-(%.2f,%.2f) m=(a=%.3f b=%.3f c=%.3f d=%.3f "
+              "tx=%.2f ty=%.2f) world=(tx=%.2f ty=%.2f) quad=(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)"
+              "(%.1f,%.1f)\n",
+              label.c_str(), kind, static_cast<unsigned>(node.characterId()),
+              static_cast<unsigned>(node.depth()), static_cast<double>(bounds->x0),
+              static_cast<double>(bounds->y0), static_cast<double>(bounds->x1),
+              static_cast<double>(bounds->y1), static_cast<double>(m.a), static_cast<double>(m.b),
+              static_cast<double>(m.c), static_cast<double>(m.d), static_cast<double>(m.tx),
+              static_cast<double>(m.ty), static_cast<double>(world.tx),
+              static_cast<double>(world.ty), static_cast<double>(p0.x), static_cast<double>(p0.y),
+              static_cast<double>(p1.x), static_cast<double>(p1.y), static_cast<double>(p2.x),
+              static_cast<double>(p2.y), static_cast<double>(p3.x), static_cast<double>(p3.y));
+          ++drawn;
+        }
+        if (node.isContainer()) {
+          for (const auto& child :
+               static_cast<reflash::DisplayObjectContainer&>(node).children()) {
+            walk(*child, world, indent + 1);
+          }
+        }
+      };
+
+  for (const auto& child : stage.root().children()) {
+    walk(*child, Mat2D{}, 0);
+  }
+  std::printf("%d draw items\n", drawn);
+  (void)backend;
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 3) {
@@ -43,6 +144,11 @@ int main(int argc, char** argv) {
   Stage stage{*movie};
   Runtime runtime{*movie, stage};
   BackendSW backend;
+  audio::AudioMixer mixer;
+  runtime.setAudioMixer(&mixer);
+  std::optional<audio::WavWriter> wav;
+  const double samples_per_tick =
+      static_cast<double>(audio::kSampleRate) / std::max(1.0, static_cast<double>(movie->frame_rate));
   // Mirror the player: relative loadMovie paths resolve next to the movie.
   const std::filesystem::path movie_path{argv[1]};
   runtime.setMovieIdentity(movie_path.string());
@@ -56,7 +162,8 @@ int main(int argc, char** argv) {
 
   int tick_count = 0;
   const bool trace_ticks = std::getenv("REFLASH_TRACE_TICKS") != nullptr;
-  const auto tick = [&runtime, &stage, &backend, &tick_count, trace_ticks]() {
+  const auto tick = [&runtime, &stage, &backend, &mixer, &wav, samples_per_tick, &tick_count,
+                     trace_ticks]() {
     if (trace_ticks) {
       std::fprintf(stderr, "[probe] tick %d\n", tick_count);
     }
@@ -64,6 +171,17 @@ int main(int argc, char** argv) {
     runtime.advance(33.0);
     stage.advanceFrame();
     stage.render(backend);
+    runtime.processAudio();
+    if (wav.has_value()) {
+      const auto frames = static_cast<std::size_t>(
+          std::llround(static_cast<double>(tick_count) * samples_per_tick) -
+          static_cast<double>(wav->framesWritten()));
+      if (frames > 0) {
+        std::vector<float> samples(frames * audio::kChannels);
+        mixer.mix(samples.data(), frames);
+        (void)wav->append(samples.data(), frames);
+      }
+    }
   };
   const auto root_frame = [&stage]() { return stage.root().currentFrame(); };
 
@@ -160,6 +278,19 @@ int main(int argc, char** argv) {
                       morph->end.records.size());
         }
       }
+    } else if (command.rfind("wav:", 0) == 0) {
+      wav.emplace();
+      if (!wav->open(command.c_str() + 4)) {
+        std::fprintf(stderr, "probe: cannot write %s\n", command.c_str() + 4);
+        return 1;
+      }
+    } else if (command == "warnings") {
+      for (const auto& warning : runtime.warnings()) {
+        std::printf("warning: %s\n", warning.c_str());
+      }
+      std::printf("%zu warnings\n", runtime.warnings().size());
+    } else if (command == "drawitems") {
+      dumpDrawItems(stage, backend);
     } else if (command == "frame") {
       std::printf("root frame %u\n", static_cast<unsigned>(root_frame()));
     } else if (command.rfind("t", 0) == 0 && command.size() > 1 &&

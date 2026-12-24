@@ -1709,7 +1709,9 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
   if (!object.visible()) {
     return;
   }
-  const Mat2D zoom = Mat2D::scaling(scale, scale);
+  // `parent_transform` already maps parent space to stage pixels, stage zoom
+  // included, so `world` is the object-to-stage transform and needs no zoom of
+  // its own.
   const Mat2D world = parent_transform * object.transform();
   const ColorTransform color = concatColorTransforms(parent_color, object.colorTransform());
   if (color.mul_a <= 0.0f) {
@@ -1734,7 +1736,7 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
         // Nothing measurable to filter, so nothing to draw.
         return;
       }
-      const BoundsRect placed = transformBounds(*local, zoom * object.transform());
+      const BoundsRect placed = transformBounds(*local, world);
       BoundsRect cropped{std::floor(placed.x0 - margin), std::floor(placed.y0 - margin),
                          std::ceil(placed.x1 + margin), std::ceil(placed.y1 + margin)};
       // Degenerate transforms can produce non-finite extents; the stage-sized
@@ -1769,7 +1771,8 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
     // The object's own filters are what we are about to apply, so its subtree
     // render must skip them (children keep theirs). The crop offset shifts the
     // object so its bounds start at the surface origin.
-    collectDrawItems(object, characters, Mat2D::translation(-area.x0, -area.y0),
+    collectDrawItems(object, characters,
+                     Mat2D::translation(-area.x0, -area.y0) * parent_transform,
                      ColorTransform{}, scale, offscreen_textures, offscreen, sub_items, context,
                      false);
     if (!sub_items.empty()) {
@@ -1836,7 +1839,7 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
 
     DrawItem item;
     item.texture = handle;
-    item.transform = zoom * world * placement;
+    item.transform = world * placement;
     item.color = color;
     item.blend = object.blendMode();
     out.push_back(item);
@@ -1860,7 +1863,7 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
     DrawItem item;
     item.texture = handle;
     item.transform =
-        zoom * world *
+        world *
         Mat2D::scaling(static_cast<float>(bitmap->width()), static_cast<float>(bitmap->height()));
     item.color = color;
     item.blend = object.blendMode();
@@ -1888,7 +1891,7 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
                        static_cast<float>(bounds.height()) * kTwipsToPixels);
     DrawItem item;
     item.texture = handle;
-    item.transform = zoom * world * placement;
+    item.transform = world * placement;
     item.color = color;
     item.blend = object.blendMode();
     out.push_back(item);

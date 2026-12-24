@@ -37,9 +37,6 @@ struct DecodeResult {
   bool ok() const noexcept { return error.empty(); }
 };
 
-/// True when MP3 support was compiled in (libmpg123 present).
-bool hasMp3Support();
-
 /// Decodes a DefineSound payload (PCM, SWF ADPCM or MP3) to 44.1 kHz stereo.
 DecodeResult decodeDefineSound(const swf::DefineSound& sound);
 
