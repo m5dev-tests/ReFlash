@@ -190,6 +190,8 @@ class BitWriter {
 inline void appendTag(std::vector<std::uint8_t>& out, swf::TagCode code,
                       std::span<const std::uint8_t> payload) {
   const auto id = static_cast<std::uint16_t>(static_cast<std::uint16_t>(code) << 6);
+  // Reserving up front also keeps GCC 14 from guessing a zero-sized region here.
+  out.reserve(out.size() + payload.size() + (payload.size() < 0x3F ? 2 : 6));
   if (payload.size() < 0x3F) {
     out.push_back(static_cast<std::uint8_t>(id | static_cast<std::uint16_t>(payload.size())));
     out.push_back(static_cast<std::uint8_t>(id >> 8));

@@ -924,9 +924,11 @@ Result Machine::runLoop(std::size_t stop_depth) {
           continue;
         }
         case kSetVariable: {
+          // Stack: name, value (value on top). The Flash compiler pushes the
+          // name first so the value it computes can land on top of it.
           Atom name;
           Atom value;
-          if (!pop(name) || !pop(value)) {
+          if (!pop(value) || !pop(name)) {
             return fail("SetVariable: stack underflow");
           }
           runtime_.setVariable(toString(name), value, scopeSpan(), current.this_value);

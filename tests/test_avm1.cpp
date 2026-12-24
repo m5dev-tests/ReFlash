@@ -177,9 +177,9 @@ void testButtonParsing() {
 
 void testInterpreterArithmetic() {
   auto tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{0, 0, 0, 255});
-  auto actions = actionPushInts({7, 5});
+  auto actions = actionPushStrings({"x"});
+  appendTags(actions, actionPushInts({7, 5}));
   appendTags(actions, actionSimple(0x47));  // Add2
-  appendTags(actions, actionPushStrings({"x"}));
   appendTags(actions, actionSimple(0x1D));  // SetVariable
   auto body = tagDoAction(actions);
   appendTags(tags, body);
@@ -315,8 +315,8 @@ void testInterpreterFunction2Registers() {
 void testInterpreterMembersAndArrays() {
   // obj = {}; obj.n = 4; arr = [obj.n, 1]
   std::vector<std::uint8_t> actions;
-  appendTags(actions, actionInitObject(0));
   appendTags(actions, actionPushStrings({"obj"}));
+  appendTags(actions, actionInitObject(0));
   appendTags(actions, actionSimple(0x1D));  // SetVariable
   appendTags(actions, actionPushStrings({"obj"}));
   appendTags(actions, actionSimple(0x1C));  // GetVariable
@@ -428,8 +428,8 @@ void testScriptOnEnterFrameTicks() {
   // this.onEnterFrame = function () { count = 1; };
   // Handlers installed from script tick once per frame; without that the
   // hoshi1 preloader waits forever for a progress check that never runs.
-  std::vector<std::uint8_t> body = actionPushInts({1});
-  appendTags(body, actionPushStrings({"count"}));
+  std::vector<std::uint8_t> body = actionPushStrings({"count"});
+  appendTags(body, actionPushInts({1}));
   appendTags(body, actionSimple(0x1D));  // SetVariable
 
   const auto body_size = static_cast<std::uint16_t>(body.size());
@@ -470,6 +470,56 @@ void testScriptOnEnterFrameTicks() {
   // the runtime ticked it.
   const reflash::Atom count = runtime.getVariable("count", {}, runtime.clipValue(root));
   CHECK(count.toNumber() == 1.0);
+}
+
+void testSetVariablePutsValueOnTop() {
+  // `so = SharedObject.getLocal("save"); so.data.hits = 1; trace(so.data.hits)`
+  // The Flash compiler pushes the assignment target first and lets the call
+  // result land on top of it; popping the name first made `so` stay undefined,
+  // which is what left hoshi1 reporting "not found sharedObject".
+  std::vector<std::uint8_t> actions = actionPushStrings({"so", "save"});
+  appendTags(actions, actionPushInts({1}));            // one argument
+  appendTags(actions, actionPushStrings({"SharedObject"}));
+  appendTags(actions, actionSimple(0x1C));             // GetVariable
+  appendTags(actions, actionPushStrings({"getLocal"}));
+  appendTags(actions, actionSimple(0x52));             // CallMethod
+  appendTags(actions, actionSimple(0x1D));             // SetVariable
+
+  appendTags(actions, actionPushStrings({"so"}));
+  appendTags(actions, actionSimple(0x1C));             // GetVariable
+  appendTags(actions, actionPushStrings({"data"}));
+  appendTags(actions, actionSimple(0x4E));             // GetMember
+  appendTags(actions, actionPushStrings({"hits"}));
+  appendTags(actions, actionPushInts({1}));
+  appendTags(actions, actionSimple(0x4F));             // SetMember
+
+  appendTags(actions, actionPushStrings({"so"}));
+  appendTags(actions, actionSimple(0x1C));             // GetVariable
+  appendTags(actions, actionPushStrings({"data"}));
+  appendTags(actions, actionSimple(0x4E));             // GetMember
+  appendTags(actions, actionPushStrings({"hits"}));
+  appendTags(actions, actionSimple(0x4E));             // GetMember
+  appendTags(actions, actionSimple(0x26));             // Trace
+
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  auto& root = fixture.stage->root();
+  root.rebuild();
+  runtime.runFrameActions(root, fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(runtime.getVariable("so", {}, runtime.clipValue(root)).isObject());
+  CHECK(!runtime.traceLog().empty());
+  if (!runtime.traceLog().empty()) {
+    CHECK(runtime.traceLog().back() == "1");
+  }
 }
 
 void testRuntimeClipProperties() {
@@ -570,8 +620,8 @@ void testRuntimeVariableBoundText() {
   place_spec.name = std::string{"box"};
   appendTags(tags, tagPlaceObject2(place_spec));
   std::vector<std::uint8_t> actions;
-  appendTags(actions, actionPushStrings({"hello"}));
   appendTags(actions, actionPushStrings({"score"}));
+  appendTags(actions, actionPushStrings({"hello"}));
   appendTags(actions, actionSimple(0x1D));  // SetVariable
   appendTags(tags, tagDoAction(actions));
   appendTags(tags, tagShowFrame());
@@ -634,6 +684,7 @@ int main() {
   testRuntimeVariableBoundText();
   testSelfReferencingGotoDoesNotRecurse();
   testScriptOnEnterFrameTicks();
+  testSetVariablePutsValueOnTop();
   testRuntimeTargetResolution();
 
   if (g_failures == 0) {

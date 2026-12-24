@@ -68,7 +68,7 @@ RunResult runActions(const std::vector<std::uint8_t>& actions, const std::string
   const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
   Fixture fixture{bytes};
   if (!fixture.ok()) {
-    result.warnings.push_back("fixture failed");
+    result.warnings = {"fixture failed"};
     return result;
   }
   reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
@@ -98,8 +98,8 @@ void appendCallFunction(std::vector<std::uint8_t>& actions, const std::string& n
 /// `so = SharedObject.getLocal("save")`
 std::vector<std::uint8_t> actionsGetLocal() {
   std::vector<std::uint8_t> actions;
-  appendCallFunction(actions, "SharedObject.getLocal", {actionPushStrings({"save"})});
   appendTags(actions, actionPushStrings({"so"}));
+  appendCallFunction(actions, "SharedObject.getLocal", {actionPushStrings({"save"})});
   appendTags(actions, actionSimple(0x1D));  // SetVariable
   return actions;
 }

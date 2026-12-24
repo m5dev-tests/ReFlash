@@ -73,11 +73,11 @@ void setMemberPath(std::vector<std::uint8_t>& actions, const std::string& base,
   op(actions, 0x4F);  // SetMember
 }
 
-/// `name = value`: SetVariable pops the name first, so it goes on top.
+/// `name = value`: the name is pushed first and the value sits on top of it.
 void setVariable(std::vector<std::uint8_t>& actions, const std::string& name,
                  const std::vector<std::uint8_t>& value) {
-  appendTags(actions, value);
   pushString(actions, name);
+  appendTags(actions, value);
   op(actions, 0x1D);  // SetVariable
 }
 
