@@ -383,33 +383,33 @@ void DisplayObjectContainer::clearFreshFlags() {
 }
 
 void DisplayObjectContainer::advanceChildren() {
-  // A child's script can rebuild the display list (gotoAndPlay resets the
-  // timeline), so walk by index and re-find our place after every tick.
-  for (std::size_t i = 0; i < children_.size();) {
-    DisplayObject* child = children_[i].get();
-    if (!child->isContainer()) {
-      ++i;
+  if (!isDisplayObjectAlive(this)) {
+    return;
+  }
+  // A child's script can rebuild the display list or destroy this container
+  // (gotoAndPlay, removeMovieClip), so hold the children in a snapshot and
+  // re-validate every pointer before touching it.
+  const std::vector<DisplayObject*> snapshot = [this] {
+    std::vector<DisplayObject*> pointers;
+    pointers.reserve(children_.size());
+    for (const auto& child : children_) {
+      pointers.push_back(child.get());
+    }
+    return pointers;
+  }();
+  for (DisplayObject* child : snapshot) {
+    if (!isDisplayObjectAlive(this) || !isDisplayObjectAlive(child)) {
+      return;
+    }
+    if (child->parent() != this || !child->isContainer()) {
       continue;
     }
+    // A clip placed during this tick starts on its own next tick.
     if (child->isFresh()) {
       child->clearFresh();
-      ++i;
       continue;
     }
     child->advanceFrame();
-    // The tick may have destroyed `child`: compare the pointer only.
-    if (i < children_.size() && children_[i].get() == child) {
-      ++i;
-      continue;
-    }
-    const auto found =
-        std::find_if(children_.begin(), children_.end(),
-                     [child](const std::unique_ptr<DisplayObject>& candidate) {
-                       return candidate.get() == child;
-                     });
-    if (found != children_.end()) {
-      i = static_cast<std::size_t>(found - children_.begin()) + 1;
-    }
   }
 }
 
@@ -1505,6 +1505,105 @@ void TextureCache::release(Backend& backend) {
   handles_.clear();
 }
 
+namespace {
+
+/// Axis-aligned rectangle in stage pixels.
+struct BoundsRect {
+  float x0{0.0f};
+  float y0{0.0f};
+  float x1{0.0f};
+  float y1{0.0f};
+
+  bool empty() const noexcept { return x1 <= x0 || y1 <= y0; }
+};
+
+BoundsRect transformBounds(const BoundsRect& rect, const Mat2D& matrix) {
+  const Vec2 corners[4] = {matrix.apply(Vec2{rect.x0, rect.y0}), matrix.apply(Vec2{rect.x1, rect.y0}),
+                           matrix.apply(Vec2{rect.x0, rect.y1}), matrix.apply(Vec2{rect.x1, rect.y1})};
+  BoundsRect out{corners[0].x, corners[0].y, corners[0].x, corners[0].y};
+  for (const Vec2& corner : corners) {
+    out.x0 = std::min(out.x0, corner.x);
+    out.y0 = std::min(out.y0, corner.y);
+    out.x1 = std::max(out.x1, corner.x);
+    out.y1 = std::max(out.y1, corner.y);
+  }
+  return out;
+}
+
+/// Bounds of `object` in its own pixel space, or nullopt for geometry this
+/// cannot measure, in which case callers fall back to a stage-sized surface.
+std::optional<BoundsRect> localPixelBounds(const DisplayObject& object,
+                                           const CharacterDictionary& characters, float scale) {
+  const CharacterDictionary& dict = object.dictionary() != nullptr ? *object.dictionary() : characters;
+  if (object.isShape()) {
+    const auto* shape = dict.findShape(object.characterId());
+    if (shape == nullptr) {
+      return std::nullopt;
+    }
+    return BoundsRect{static_cast<float>(shape->bounds.xmin) * kTwipsToPixels,
+                      static_cast<float>(shape->bounds.ymin) * kTwipsToPixels,
+                      static_cast<float>(shape->bounds.xmax) * kTwipsToPixels,
+                      static_cast<float>(shape->bounds.ymax) * kTwipsToPixels};
+  }
+  if (object.isBitmap()) {
+    const Surface* bitmap = static_cast<const BitmapObject&>(object).bitmap();
+    if (bitmap == nullptr) {
+      return std::nullopt;
+    }
+    return BoundsRect{0.0f, 0.0f, static_cast<float>(bitmap->width()),
+                      static_cast<float>(bitmap->height())};
+  }
+  if (object.isText()) {
+    const auto* rendered = static_cast<const TextDisplayObject&>(object).textRender(scale, dict);
+    if (rendered == nullptr || rendered->surface.empty() || scale <= 0.0f) {
+      return BoundsRect{};
+    }
+    return BoundsRect{0.0f, 0.0f, static_cast<float>(rendered->surface.width()) / scale,
+                      static_cast<float>(rendered->surface.height()) / scale};
+  }
+  if (object.isContainer()) {
+    const auto& container = static_cast<const DisplayObjectContainer&>(object);
+    if (container.children().empty()) {
+      return BoundsRect{};
+    }
+    std::optional<BoundsRect> union_rect;
+    for (const auto& child : container.children()) {
+      const auto child_rect = localPixelBounds(*child, characters, scale);
+      if (!child_rect.has_value()) {
+        return std::nullopt;
+      }
+      const BoundsRect placed = transformBounds(*child_rect, child->transform());
+      if (!union_rect.has_value()) {
+        union_rect = placed;
+        continue;
+      }
+      union_rect->x0 = std::min(union_rect->x0, placed.x0);
+      union_rect->y0 = std::min(union_rect->y0, placed.y0);
+      union_rect->x1 = std::max(union_rect->x1, placed.x1);
+      union_rect->y1 = std::max(union_rect->y1, placed.y1);
+    }
+    return union_rect;
+  }
+  return std::nullopt;
+}
+
+/// Pixels a filter list spreads its result beyond the source bounds.
+float filterMargin(std::span<const swf::Filter> filters, float scale) {
+  float margin = 0.0f;
+  for (const auto& filter : filters) {
+    const float blur = std::max(filter.blur_x, filter.blur_y);
+    // Box blurs of `passes` steps reach roughly passes * radius.
+    const int passes = std::max(1, static_cast<int>(filter.passes));
+    margin = std::max(margin, blur * static_cast<float>(passes) * 2.0f);
+    if (filter.kind == swf::FilterKind::DropShadow) {
+      margin = std::max(margin, std::abs(filter.distance));
+    }
+  }
+  return std::ceil(margin * std::max(scale, 0.0f)) + 2.0f;
+}
+
+}  // namespace
+
 void collectDrawItems(const DisplayObject& object, const CharacterDictionary& characters,
                       const Mat2D& parent_transform, const ColorTransform& parent_color,
                       float scale, TextureCache& textures, Backend& backend,
@@ -1526,7 +1625,44 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
     // Render the subtree on its own, filter it, then composite the result as a
     // single textured quad. The object's own transform and colour are baked
     // into the offscreen pixels, so the quad only needs the parent's colour.
-    auto surface = context->scratch->acquire(context->width, context->height);
+    //
+    // The surface is cropped to the object's bounds plus the filter's spread:
+    // a stage-sized surface per filtered object makes glow-heavy movies render
+    // at well under one frame per second.
+    const float margin = filterMargin(object.filters(), scale);
+    BoundsRect area{0.0f, 0.0f, static_cast<float>(context->width),
+                    static_cast<float>(context->height)};
+    if (const auto local = localPixelBounds(object, characters, scale); local.has_value()) {
+      if (local->empty()) {
+        // Nothing measurable to filter, so nothing to draw.
+        return;
+      }
+      const BoundsRect placed = transformBounds(*local, zoom * object.transform());
+      BoundsRect cropped{std::floor(placed.x0 - margin), std::floor(placed.y0 - margin),
+                         std::ceil(placed.x1 + margin), std::ceil(placed.y1 + margin)};
+      // Degenerate transforms can produce non-finite extents; the stage-sized
+      // surface is the safe fallback.
+      if (std::isfinite(cropped.x0) && std::isfinite(cropped.y0) && std::isfinite(cropped.x1) &&
+          std::isfinite(cropped.y1)) {
+        cropped.x0 = std::max(cropped.x0, 0.0f);
+        cropped.y0 = std::max(cropped.y0, 0.0f);
+        cropped.x1 = std::min(cropped.x1, static_cast<float>(context->width));
+        cropped.y1 = std::min(cropped.y1, static_cast<float>(context->height));
+        if (cropped.empty()) {
+          return;
+        }
+        area = cropped;
+      }
+    }
+    const int surface_width =
+        std::clamp(static_cast<int>(area.x1 - area.x0), 1, context->width);
+    const int surface_height =
+        std::clamp(static_cast<int>(area.y1 - area.y0), 1, context->height);
+    if (context->largest_filter_surface != nullptr) {
+      *context->largest_filter_surface =
+          std::max(*context->largest_filter_surface, surface_width * surface_height);
+    }
+    auto surface = context->scratch->acquire(surface_width, surface_height);
     BackendSW offscreen;
     TextureCache offscreen_textures;
     std::vector<DrawItem> sub_items;
@@ -1534,9 +1670,11 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
         context->transient_textures != nullptr ? context->transient_textures->size() : 0;
     offscreen.beginFrame(*surface);
     // The object's own filters are what we are about to apply, so its subtree
-    // render must skip them (children keep theirs).
-    collectDrawItems(object, characters, Mat2D{}, ColorTransform{}, scale, offscreen_textures,
-                     offscreen, sub_items, context, false);
+    // render must skip them (children keep theirs). The crop offset shifts the
+    // object so its bounds start at the surface origin.
+    collectDrawItems(object, characters, Mat2D::translation(-area.x0, -area.y0),
+                     ColorTransform{}, scale, offscreen_textures, offscreen, sub_items, context,
+                     false);
     if (!sub_items.empty()) {
       offscreen.drawBatch(sub_items);
     }
@@ -1555,7 +1693,8 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
     if (handle != kNoTexture) {
       DrawItem item;
       item.texture = handle;
-      item.transform = Mat2D::scaling(static_cast<float>(surface->width()),
+      item.transform = Mat2D::translation(area.x0, area.y0) *
+                       Mat2D::scaling(static_cast<float>(surface->width()),
                                       static_cast<float>(surface->height()));
       item.color = parent_color;
       item.blend = object.blendMode();
@@ -1673,6 +1812,7 @@ void Stage::render(Backend& backend) {
   std::vector<DrawItem> items;
   const Mat2D zoom = Mat2D::scaling(scale_, scale_);
   filtered_objects_ = 0;
+  largest_filter_surface_ = 0;
   std::vector<TextureHandle> transient;
   RenderContext context;
   context.scratch = &scratch_;
@@ -1680,6 +1820,7 @@ void Stage::render(Backend& backend) {
   context.height = surface_.height();
   context.transient_textures = &transient;
   context.filtered_objects = &filtered_objects_;
+  context.largest_filter_surface = &largest_filter_surface_;
   for (const auto& child : root_.children()) {
     collectDrawItems(*child, movie_->characters, zoom, ColorTransform{}, scale_, textures_, backend,
                      items, &context);

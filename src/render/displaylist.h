@@ -653,6 +653,8 @@ struct RenderContext {
   std::vector<TextureHandle>* transient_textures{nullptr};
   /// Number of filtered objects rendered (diagnostics/tests).
   std::size_t* filtered_objects{nullptr};
+  /// Largest offscreen filter surface in pixels, for budget checks (tests).
+  int* largest_filter_surface{nullptr};
 };
 
 /// Appends the draw items for `object` and its descendants, treating `object`
@@ -718,6 +720,8 @@ class Stage {
   ScratchArena& scratch() noexcept { return scratch_; }
   /// Number of filter passes applied by the last render() (diagnostics/tests).
   std::size_t filteredObjects() const noexcept { return filtered_objects_; }
+  /// Largest offscreen filter surface used by the last render, in pixels.
+  int largestFilterSurface() const noexcept { return largest_filter_surface_; }
   /// Drops cached textures; call before destroying the backend they belong to.
   void releaseTextures(Backend& backend);
 
@@ -734,6 +738,7 @@ class Stage {
   DisplayObject::DetachHook detach_hook_;
   ScratchArena scratch_;
   std::size_t filtered_objects_{0};
+  int largest_filter_surface_{0};
 };
 
 }  // namespace reflash

@@ -528,6 +528,51 @@ void testStageRendersFilteredSprite() {
   CHECK(stage.scratch().inUse() == 0);
 }
 
+void testFilterSurfaceIsCroppedToBounds() {
+  std::printf("Filtered objects use a surface sized to their bounds, not the stage\n");
+  std::vector<std::uint8_t> tags;
+  const auto shape = reflash::test::tagDefineShapeRect(
+      5, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{255, 0, 0, 255});
+  tags.insert(tags.end(), shape.begin(), shape.end());
+
+  PlaceSpec spec;
+  spec.depth = 1;
+  spec.character_id = 5;
+  spec.matrix = swf::Matrix{1.0f, 1.0f, 0.0f, 0.0f, 2000, 2000};
+  spec.filter_list = reflash::test::filterList({reflash::test::filterBlur(2.0f, 2.0f, 1)});
+  const auto place = reflash::test::tagPlaceObject3(spec);
+  tags.insert(tags.end(), place.begin(), place.end());
+  const auto show = reflash::test::tagShowFrame();
+  tags.insert(tags.end(), show.begin(), show.end());
+
+  // A 1000x1000 px stage holding one 100x100 px filtered shape at (100, 100).
+  const auto bytes = reflash::test::buildMovie(swf::Rect{0, 20000, 0, 20000}, 12.0f, 1, tags);
+  const auto reader = swf::Reader::open(bytes);
+  CHECK(reader.has_value());
+  if (!reader) {
+    return;
+  }
+  const auto movie = reflash::buildMovieDefinition(*reader);
+  CHECK(movie.has_value());
+  if (!movie) {
+    return;
+  }
+
+  reflash::Stage stage{*movie};
+  BackendSW backend;
+  stage.render(backend);
+  CHECK(stage.filteredObjects() == 1);
+  // Blur 2 with one pass spreads ~6 px each way, so the offscreen surface stays
+  // near 112x112 instead of the 1000x1000 stage.
+  const int surface_pixels = stage.largestFilterSurface();
+  CHECK(surface_pixels > 0);
+  CHECK(surface_pixels < 200 * 200);
+  // The filtered result still lands where the shape was placed.
+  const Rgba8 interior = stage.surface().getPixel(150, 150);
+  CHECK(interior.r == 255);
+  CHECK(interior.a == 255);
+}
+
 }  // namespace
 
 int main() {
@@ -542,6 +587,7 @@ int main() {
   testHtmlParsingAndRendering();
   testBrokenControlTagKeepsSprite();
   testStageRendersFilteredSprite();
+  testFilterSurfaceIsCroppedToBounds();
 
   if (g_failures == 0) {
     std::printf("all filter tests passed\n");

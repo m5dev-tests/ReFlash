@@ -1781,8 +1781,13 @@ void Runtime::onFrameActions(MovieClipObject& clip, const swf::TimelineFrame& fr
   if (!isDisplayObjectAlive(&clip)) {
     return;
   }
-  for (DisplayObject* listener : clip.frameListeners()) {
-    if (listener != nullptr) {
+  // A handler may unload clips, so tick a copy rather than the live vector.
+  const std::vector<DisplayObject*> listeners = clip.frameListeners();
+  for (DisplayObject* listener : listeners) {
+    if (!isDisplayObjectAlive(&clip)) {
+      return;
+    }
+    if (isDisplayObjectAlive(listener)) {
       fireClipEvent(*listener, swf::ClipEventEnterFrame);
     }
   }

@@ -368,6 +368,10 @@ struct Frame {
   std::vector<Atom> constant_pool;
 };
 
+/// Actions one script block may execute before it is abandoned. Flash aborts
+/// runaway scripts after a few seconds; a fixed count is cheaper and stable.
+constexpr std::size_t kActionBudget = 2'000'000;
+
 class Machine {
  public:
   Machine(Runtime& runtime, DisplayObject* target, Atom this_value, std::vector<Atom> scope)
@@ -432,6 +436,9 @@ class Machine {
   std::vector<Atom> stack_;
   std::vector<Frame> frames_;
   int depth_guard_{0};
+  /// Actions executed by this script, capped so a runaway loop cannot freeze
+  /// the player the way a real Flash script timeout would prevent.
+  std::size_t budget_{kActionBudget};
 };
 
 bool Machine::readPushValue(Code& code) {
@@ -682,6 +689,10 @@ Result Machine::execute(std::span<const std::uint8_t> code, std::span<const Atom
 
 Result Machine::runLoop(std::size_t stop_depth) {
   while (frames_.size() > stop_depth) {
+    if (budget_ == 0) {
+      return fail("script ran too long (action budget exhausted)");
+    }
+    --budget_;
     Frame& current = frame();
     if (current.ip >= current.code.size()) {
       // Running off the end of a block behaves like an implicit return.
