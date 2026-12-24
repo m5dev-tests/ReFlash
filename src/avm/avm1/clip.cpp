@@ -153,9 +153,8 @@ void Runtime::buildGlobals() {
                                  }));
 
   setGlobal("getTimer", FunctionObject::makeNative(
-                            "getTimer", [](Runtime&, Atom, std::span<const Atom>) {
-                              return Atom::makeDouble(static_cast<double>(std::clock()) * 1000.0 /
-                                                      static_cast<double>(CLOCKS_PER_SEC));
+                            "getTimer", [](Runtime& runtime, Atom, std::span<const Atom>) {
+                              return Atom::makeDouble(runtime.elapsedMilliseconds());
                             }));
 
   setGlobal("Number", FunctionObject::makeNative("Number", [](Runtime&, Atom, std::span<const Atom> args) {
@@ -393,6 +392,7 @@ void Runtime::installHooksOn(DisplayObject& object) {
 }
 
 void Runtime::advance(double delta_ms) {
+  elapsed_ms_ += delta_ms;
   for (auto& interval : intervals_) {
     interval.elapsed_ms += delta_ms;
     if (interval.interval_ms <= 0.0) {

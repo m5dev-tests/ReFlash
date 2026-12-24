@@ -148,6 +148,8 @@ class Runtime : public FrameScriptSink {
   DisplayObject* resolveTarget(std::string_view path, DisplayObject* relative_to = nullptr);
   /// Full Flash path of `object` ("_level0.a.b").
   std::string targetPath(const DisplayObject& object) const;
+  /// Movie time in milliseconds, as AVM1's getTimer() reports it.
+  double elapsedMilliseconds() const noexcept { return elapsed_ms_; }
 
   // --- clip control --------------------------------------------------------
 
@@ -422,6 +424,8 @@ class Runtime : public FrameScriptSink {
   std::string shared_object_hash_;
 
   std::vector<Interval> intervals_;
+  /// Milliseconds of movie time accumulated by advance(), reported by getTimer.
+  double elapsed_ms_{0.0};
   std::uint32_t next_interval_id_{1};
   std::size_t interval_fires_{0};
 

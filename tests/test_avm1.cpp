@@ -812,6 +812,32 @@ void testRuntimeTargetResolution() {
   CHECK(runtime.resolveTarget("_root.missing") == nullptr);
 }
 
+void testGetTimerCountsMovieTime() {
+  // getTimer() reports the movie time fed to advance(), not CPU time.
+  std::vector<std::uint8_t> actions;
+  appendTags(actions, actionPushInts({0}));              // no arguments
+  appendTags(actions, actionPushStrings({"getTimer"}));
+  appendTags(actions, actionSimple(0x3D));               // CallFunction
+  appendTags(actions, actionSimple(0x26));               // Trace
+
+  auto tags = tagDoAction(actions);
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.advance(500.0);
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(runtime.traceLog().size() == 1);
+  if (runtime.traceLog().size() == 1) {
+    CHECK(runtime.traceLog()[0] == "500");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -833,6 +859,7 @@ int main() {
   testScriptOnEnterFrameTicks();
   testSetVariablePutsValueOnTop();
   testRuntimeTargetResolution();
+  testGetTimerCountsMovieTime();
 
   if (g_failures == 0) {
     std::printf("avm1: all checks passed\n");
