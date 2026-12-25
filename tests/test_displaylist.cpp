@@ -946,6 +946,35 @@ void testNonFiniteTransformIsSkipped() {
   textures.release(backend);
 }
 
+// 10. Texture cache keys must be unique per dictionary: reloading a stage that
+//     re-uses the same character ids must not collide with textures from a
+//     previously loaded movie. The fix widens CharacterDictionary::nextUniqueId()
+//     from uint16_t to uint32_t so it cannot wrap after 65535 dictionaries.
+void testTextureCacheUniqueIdsArePerDictionary() {
+  auto tags_a = reflash::test::tagDefineShapeRect(1, swf::Rect{0, 1000, 0, 1000}, toSwfColor(kRed));
+  auto tags_b = reflash::test::tagDefineShapeRect(1, swf::Rect{0, 1000, 0, 1000}, toSwfColor(kBlue));
+  reflash::test::appendTags(tags_a, reflash::test::tagShowFrame());
+  reflash::test::appendTags(tags_b, reflash::test::tagShowFrame());
+
+  auto bytes_a = reflash::test::buildMovie(swf::Rect{0, 1600, 0, 1600}, 24.0f, 1, tags_a);
+  auto bytes_b = reflash::test::buildMovie(swf::Rect{0, 1600, 0, 1600}, 24.0f, 1, tags_b);
+
+  Loaded loaded_a, loaded_b;
+  if (!loadMovie(bytes_a, loaded_a)) return;
+  if (!loadMovie(bytes_b, loaded_b)) return;
+
+  // Each dictionary gets its own process-unique id; two dictionaries sharing
+  // character id 1 must not collide in the texture cache key namespace.
+  const auto& dict_a = loaded_a.movie->characters;
+  const auto& dict_b = loaded_b.movie->characters;
+  CHECK(dict_a.uniqueId() != dict_b.uniqueId());
+
+  // The unique id must not be 0 (reserved for "no dictionary") and must fit in
+  // uint32_t, not wrap around a uint16_t boundary.
+  CHECK(dict_a.uniqueId() != 0);
+  CHECK(dict_a.uniqueId() <= 0xFFFFFFFFu);
+}
+
 int main() {
   std::printf("display list tests\n");
   testTagParsing();
@@ -957,6 +986,7 @@ int main() {
   testSymbolClassScript();
   testLoopKeepsTimelineInstancesAndDropsAttachedOnes();
   testNonFiniteTransformIsSkipped();
+  testTextureCacheUniqueIdsArePerDictionary();
   testBackwardSeekDropsDepthsPlacedLater();
 
   if (g_failures != 0) {

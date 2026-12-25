@@ -146,8 +146,8 @@ void applyPlaceFields(DisplayObject& object, const swf::PlaceObjectTag& place) {
 
 // --- CharacterDictionary ---------------------------------------------------
 
-std::uint16_t CharacterDictionary::nextUniqueId() {
-  static std::atomic<std::uint16_t> counter{1};
+std::uint32_t CharacterDictionary::nextUniqueId() {
+  static std::atomic<std::uint32_t> counter{1};
   return counter.fetch_add(1, std::memory_order_relaxed);
 }
 

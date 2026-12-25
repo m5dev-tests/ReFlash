@@ -39,7 +39,7 @@ class CharacterDictionary {
 
   /// Process-unique id: two movies can define the same character ids, so
   /// texture cache keys must be namespaced per dictionary.
-  std::uint16_t uniqueId() const noexcept { return unique_id_; }
+  std::uint32_t uniqueId() const noexcept { return unique_id_; }
 
   void addShape(const swf::Shape& shape);
   void addMorphShape(const swf::MorphShape& shape);
@@ -82,8 +82,8 @@ class CharacterDictionary {
   bool empty() const noexcept { return size() == 0; }
 
  private:
-  std::uint16_t unique_id_{nextUniqueId()};
-  static std::uint16_t nextUniqueId();
+  std::uint32_t unique_id_{nextUniqueId()};
+  static std::uint32_t nextUniqueId();
   std::unordered_map<CharacterId, swf::Shape> shapes_;
   std::unordered_map<CharacterId, swf::MorphShape> morph_shapes_;
   std::unordered_map<CharacterId, swf::SpriteDefinition> sprites_;
