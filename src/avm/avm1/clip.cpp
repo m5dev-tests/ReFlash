@@ -2214,10 +2214,14 @@ bool Runtime::writeClipProperty(DisplayObject& clip, std::string_view name, Atom
   Mat2D transform = clip.transform();
   ColorTransform color = clip.colorTransform();
   const double numeric = toNumber(value);
+  // Flash treats an undefined/NaN numeric assignment to _x/_y as 0: NaN coordinates
+  // would otherwise make the clip invisible forever (stg_1's mc_star reads dx/nx
+  // that the parent never defines, yielding NaN _x/_y).
+  const auto finite_num = std::isnan(numeric) ? 0.0 : numeric;
   if (name == "_x") {
-    transform.tx = static_cast<float>(numeric);
+    transform.tx = static_cast<float>(finite_num);
   } else if (name == "_y") {
-    transform.ty = static_cast<float>(numeric);
+    transform.ty = static_cast<float>(finite_num);
   } else if (name == "_xscale") {
     transform.a = static_cast<float>(numeric / 100.0);
   } else if (name == "_yscale") {

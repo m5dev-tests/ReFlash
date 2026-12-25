@@ -239,16 +239,16 @@ std::vector<float> resampleTo44100(std::span<const std::int16_t> interleaved, in
 }
 
 void limitPeak(std::vector<float>& samples) {
-  float peak = 0.0f;
-  for (const float sample : samples) {
-    peak = std::max(peak, std::abs(sample));
-  }
-  if (peak <= 1.0f) {
-    return;
-  }
-  const float gain = 1.0f / peak;
+  // Soft limiter: linear below the knee, tanh above it. Continuous in value and
+  // slope at the knee so loud material rounds off instead of flat-topping.
+  constexpr float knee = 0.7f;
   for (float& sample : samples) {
-    sample *= gain;
+    const float magnitude = std::abs(sample);
+    if (magnitude > knee) {
+      const float over = (magnitude - knee) / (1.0f - knee);
+      const float limited = knee + (1.0f - knee) * std::tanh(over);
+      sample = std::copysign(limited, sample);
+    }
   }
 }
 

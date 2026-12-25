@@ -251,19 +251,26 @@ void testMixerSoftLimit() {
   CHECK(peak < 1.0f);
 }
 
-void testLimitPeakScalesOnlyOvershoot() {
-  // MP3 reconstruction can exceed 0 dBFS; the mixer would hard-clip it, so the
-  // decoder scales the whole sound back to full scale instead.
+void testLimitPeakSoftLimitsOvershoot() {
+  // MP3 reconstruction can exceed 0 dBFS; soft-limiting keeps samples in range
+  // without flat-topping. Values below the knee pass through unchanged.
+  constexpr float knee = 0.7f;
   std::vector<float> quiet{0.1f, -0.5f, 0.25f, -0.75f};
   reflash::audio::limitPeak(quiet);
   CHECK(quiet[0] == 0.1f);
-  CHECK(quiet[3] == -0.75f);
+  CHECK(quiet[1] == -0.5f);
+  CHECK(quiet[2] == 0.25f);
+  // -0.75 has magnitude 0.75 > knee 0.7, so it is soft-limited slightly:
+  // magnitude shrinks toward knee but stays above it.
+  CHECK(quiet[3] > -0.75f && quiet[3] < -knee);
 
   std::vector<float> loud{0.5f, -1.259f, 0.25f, 0.0f};
   reflash::audio::limitPeak(loud);
-  CHECK(std::abs(std::abs(loud[1]) - 1.0f) < 1e-6f);
-  CHECK(std::abs(loud[0] - 0.5f / 1.259f) < 1e-6f);
-  CHECK(std::abs(loud[2] - 0.25f / 1.259f) < 1e-6f);
+  // 0.5 and 0.25 are below the knee: unchanged.
+  CHECK(loud[0] == 0.5f);
+  CHECK(loud[2] == 0.25f);
+  // -1.259 is over the knee: tanh-limited toward -1.0 but not beyond.
+  CHECK(loud[1] > -1.0f && loud[1] < -knee);
 }
 
 void testMixerBasics() {
@@ -665,7 +672,7 @@ int main() {
   testAdpcmDecode();
   testDefineSoundDecode();
   testMixerSoftLimit();
-  testLimitPeakScalesOnlyOvershoot();
+  testLimitPeakSoftLimitsOvershoot();
   testMixerBasics();
   testMixerLooping();
   testMixerRange();
