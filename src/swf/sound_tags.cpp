@@ -19,13 +19,15 @@ std::optional<SoundInfo> readSoundInfo(ByteReader& reader, Diagnostic* diagnosti
     fail(diagnostic, "SOUNDINFO: truncated flags", reader.position());
     return std::nullopt;
   }
+  // UB[2] reserved, then SyncStop, SyncNoMultiple, HasEnvelope, HasLoops,
+  // HasOutPoint, HasInPoint from the top down.
   SoundInfo info;
-  info.sync_stop = (*flags & 0x40u) != 0;
-  info.sync_no_multiple = (*flags & 0x20u) != 0;
-  const bool has_envelope = (*flags & 0x10u) != 0;
-  const bool has_loops = (*flags & 0x08u) != 0;
-  const bool has_out_point = (*flags & 0x04u) != 0;
-  const bool has_in_point = (*flags & 0x02u) != 0;
+  info.sync_stop = (*flags & 0x20u) != 0;
+  info.sync_no_multiple = (*flags & 0x10u) != 0;
+  const bool has_envelope = (*flags & 0x08u) != 0;
+  const bool has_loops = (*flags & 0x04u) != 0;
+  const bool has_out_point = (*flags & 0x02u) != 0;
+  const bool has_in_point = (*flags & 0x01u) != 0;
 
   if (has_in_point) {
     const auto in_point = reader.u32();
@@ -178,6 +180,10 @@ std::optional<ButtonSoundTag> parseDefineButtonSound(std::span<const std::uint8_
   std::optional<StartSoundTag>* slots[4] = {&out.up_to_over, &out.over_to_down, &out.down_to_over,
                                             &out.over_to_up};
   for (auto* slot : slots) {
+    // Legacy writers may stop early instead of emitting a trailing id 0.
+    if (reader.remaining() < 2) {
+      break;
+    }
     const auto sound_id = reader.u16();
     if (!sound_id) {
       fail(diagnostic, "DefineButtonSound: truncated sound id", reader.position());

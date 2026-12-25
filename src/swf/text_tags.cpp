@@ -244,18 +244,18 @@ std::optional<Font> parseDefineFont(TagCode code, std::span<const std::uint8_t> 
   std::size_t glyph_count = 0;
   if (font.version == FontVersion::V1) {
     // DefineFont stores no glyph count: OffsetTable[0] is the table's own size
-    // in bytes, (NumGlyphs + 1) * 2.
+    // in bytes, so the table holds first_offset / 2 entries.
     constexpr std::size_t kTableStart = 2;
     parser.seek(kTableStart);
     const std::uint16_t first_offset = parser.u16();
-    if (first_offset < 4 || first_offset % 2 != 0) {
+    if (first_offset < 2 || first_offset % 2 != 0) {
       if (diagnostic != nullptr) {
         *diagnostic = parser.failed() ? parser.diagnostic()
                                       : Diagnostic{"DefineFont offset table is malformed", 0};
       }
       return std::nullopt;
     }
-    glyph_count = first_offset / 2 - 1;
+    glyph_count = first_offset / 2;
     // Rewind: the offset table starts right after the font id.
     parser.seek(kTableStart);
   } else {
@@ -289,8 +289,26 @@ std::optional<Font> parseDefineFont(TagCode code, std::span<const std::uint8_t> 
   const std::size_t table_start = parser.position();
   std::vector<std::uint32_t> offsets;
   offsets.reserve(glyph_count + 1);
-  for (std::size_t i = 0; i <= glyph_count && !parser.failed(); ++i) {
-    offsets.push_back(font.wide_offsets ? parser.u32() : parser.u16());
+  if (font.version == FontVersion::V1) {
+    // The spec appends the final glyph's end offset (NumGlyphs + 1 entries), so
+    // the last entry lands exactly on the end of the payload. Flash 3/4 era
+    // writers emit one start offset per glyph instead and stop there, which is
+    // what leaves a single-glyph font with a two-byte table.
+    for (std::size_t i = 0; i < glyph_count && !parser.failed(); ++i) {
+      offsets.push_back(parser.u16());
+    }
+    if (!parser.failed()) {
+      const auto payload_end = static_cast<std::uint32_t>(payload.size() - table_start);
+      if (!offsets.empty() && offsets.back() == payload_end) {
+        --glyph_count;
+      } else {
+        offsets.push_back(payload_end);
+      }
+    }
+  } else {
+    for (std::size_t i = 0; i <= glyph_count && !parser.failed(); ++i) {
+      offsets.push_back(font.wide_offsets ? parser.u32() : parser.u16());
+    }
   }
   if (parser.failed()) {
     if (diagnostic != nullptr) {

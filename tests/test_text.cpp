@@ -219,16 +219,22 @@ std::vector<std::uint8_t> tagDefineFont2(const FontSpec& spec, bool font3) {
 }
 
 /// DefineFont (tag 10) with 16-bit offsets and no layout, plus its DefineFontInfo.
-std::vector<std::uint8_t> tagDefineFontV1(const FontSpec& spec, std::string_view name) {
+///
+/// `legacy_table` writes the Flash 3/4 form: one start offset per glyph and no
+/// trailing end offset, which is what real 1999-era generators emitted.
+std::vector<std::uint8_t> tagDefineFontV1(const FontSpec& spec, std::string_view name,
+                                          bool legacy_table = false) {
   BitWriter writer;
   writer.u16(spec.font_id);
-  const std::size_t table_bytes = (spec.glyphs.size() + 1) * 2;
+  const std::size_t table_bytes = (spec.glyphs.size() + (legacy_table ? 0 : 1)) * 2;
   std::size_t offset = table_bytes;
   for (std::size_t i = 0; i < spec.glyphs.size(); ++i) {
     writer.u16(static_cast<std::uint16_t>(offset));
     offset += spec.glyphs[i].size();
   }
-  writer.u16(static_cast<std::uint16_t>(offset));
+  if (!legacy_table) {
+    writer.u16(static_cast<std::uint16_t>(offset));
+  }
   for (const auto& glyph : spec.glyphs) {
     writer.append(glyph);
   }
@@ -514,6 +520,35 @@ void testDefineFontInfoMerge() {
   CHECK(merged != nullptr);
   CHECK(merged != nullptr && merged->name == "Legacy");
   CHECK(merged != nullptr && merged->glyphForCode('A').value_or(99) == 0);
+}
+
+void testDefineFontV1LegacyTable() {
+  std::printf("DefineFont offset table without a trailing end offset\n");
+  FontSpec single = squareFont(7, 800, 900);
+  {
+    const auto tags = tagDefineFontV1(single, "Single", true);
+    swf::TagWalker walker{tags};
+    const auto tag = walker.next();
+    const auto font = swf::parseDefineFont(swf::TagCode::DefineFont, walker.payload(*tag));
+    CHECK(font.has_value());
+    CHECK(font && font->glyphCount() == 1);
+    CHECK(font && font->glyphs.size() == 1);
+  }
+
+  FontSpec pair = squareFont(9, 800, 900);
+  pair.glyphs.push_back(glyphRectangle(0, -400, 300, 0));
+  pair.codes.push_back('B');
+  pair.advances.push_back(500);
+  {
+    const auto tags = tagDefineFontV1(pair, "Pair", true);
+    swf::TagWalker walker{tags};
+    const auto tag = walker.next();
+    const auto font = swf::parseDefineFont(swf::TagCode::DefineFont, walker.payload(*tag));
+    CHECK(font.has_value());
+    CHECK(font && font->glyphCount() == 2);
+    // The last glyph runs to the end of the tag, so its outline must be present.
+    CHECK(font && font->glyphs.size() == 2 && font->glyphs[1].bounds.width() == 300);
+  }
 }
 
 void testDefineTextParsing() {
@@ -1038,6 +1073,7 @@ int main() {
   testDefineFont2Parsing();
   testDefineFont3EmSquare();
   testDefineFontInfoMerge();
+  testDefineFontV1LegacyTable();
   testDefineTextParsing();
   testStaticTextRendersInk();
   testStaticTextLineTopKeepsInk();

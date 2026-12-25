@@ -464,6 +464,84 @@ void testStartSoundTag() {
   CHECK(ranged.mixer.takeFinished().size() == 1);
 }
 
+/// SOUNDINFO bits are read top-down after two reserved bits, so a plain
+/// "play once, no multiple" tag is 0x10. Reading the flags one bit off turns
+/// that into HasEnvelope and drops the tag, silencing whole movies.
+void testSoundInfoFlags() {
+  {
+    // StartSound(sound 19, SoundInfo 0x10) as written by saaids ogood.swf.
+    const std::uint8_t raw[] = {19, 0, 0x10};
+    swf::Diagnostic diagnostic;
+    const auto start = swf::parseStartSound(raw, &diagnostic);
+    CHECK(start.has_value());
+    if (!start.has_value()) {
+      return;
+    }
+    CHECK(start->sound_id == 19);
+    CHECK(start->info.sync_no_multiple);
+    CHECK(!start->info.sync_stop);
+    CHECK(!start->info.has_in_point);
+    CHECK(!start->info.has_out_point);
+    CHECK(start->info.loop_count == 1);  // play once
+    CHECK(start->info.envelope.empty());
+  }
+  {
+    const std::uint8_t raw[] = {7, 0, 0x20};
+    const auto start = swf::parseStartSound(raw, nullptr);
+    CHECK(start.has_value() && start->info.sync_stop && !start->info.sync_no_multiple);
+  }
+  {
+    // InPoint | OutPoint | LoopCount, no envelope.
+    std::vector<std::uint8_t> raw{3, 0, 0x07};
+    for (std::uint8_t byte : {0x00, 0x11, 0x00, 0x00}) {  // in point 0x1100, LE
+      raw.push_back(byte);
+    }
+    for (std::uint8_t byte : {0x00, 0x22, 0x00, 0x00}) {  // out point 0x2200, LE
+      raw.push_back(byte);
+    }
+    raw.push_back(0x03);
+    raw.push_back(0x00);  // loop count 3
+    const auto start = swf::parseStartSound(raw, nullptr);
+    CHECK(start.has_value());
+    if (start.has_value()) {
+      CHECK(start->info.has_in_point && start->info.in_point == 0x1100u);
+      CHECK(start->info.has_out_point && start->info.out_point == 0x2200u);
+      CHECK(start->info.loop_count == 3);
+      CHECK(start->info.envelope.empty());
+    }
+  }
+  {
+    // HasEnvelope with one point.
+    std::vector<std::uint8_t> raw{4, 0, 0x08, 0x04};  // env count 1 in the top 6 bits
+    for (std::uint8_t byte : {0x00, 0x10, 0x00, 0x00}) {
+      raw.push_back(byte);  // sample position 0x1000, LE
+    }
+    raw.push_back(0x00);
+    raw.push_back(0x80);  // left 0x8000
+    raw.push_back(0x00);
+    raw.push_back(0x40);  // right 0x4000
+    const auto start = swf::parseStartSound(raw, nullptr);
+    CHECK(start.has_value());
+    if (start.has_value()) {
+      CHECK(start->info.envelope.size() == 1);
+      CHECK(start->info.envelope[0].left == 0x8000);
+      CHECK(start->info.envelope[0].right == 0x4000);
+    }
+  }
+  {
+    // DefineButtonSound with three populated triggers and no fourth slot.
+    const std::uint8_t raw[] = {3, 0, 5, 0, 0x10, 6, 0, 0x10, 7, 0, 0x10};
+    const auto sounds = swf::parseDefineButtonSound(raw, nullptr);
+    CHECK(sounds.has_value());
+    if (sounds.has_value()) {
+      CHECK(sounds->up_to_over.has_value() && sounds->up_to_over->sound_id == 5);
+      CHECK(sounds->over_to_down.has_value() && sounds->over_to_down->sound_id == 6);
+      CHECK(sounds->down_to_over.has_value() && sounds->down_to_over->sound_id == 7);
+      CHECK(!sounds->over_to_up.has_value());
+    }
+  }
+}
+
 void testStreamBlockTag() {
   // 8-bit mono PCM stream at 22 kHz; the head says 5512 but the payload is
   // resampled from the header's own rate, so only the format matters here.
@@ -679,6 +757,7 @@ int main() {
   testMixerStream();
   testWavWriter();
   testStartSoundTag();
+  testSoundInfoFlags();
   testStreamBlockTag();
   testAvm1SoundObject();
   testButtonSounds();

@@ -660,14 +660,16 @@ inline std::vector<std::uint8_t> tagDoAbc2(std::string_view name,
 
 // --- sound tag builders ----------------------------------------------------
 
-/// SOUNDINFO flags byte: bit 1 = InPoint, bit 2 = OutPoint, bit 3 = LoopCount.
+/// SOUNDINFO flags byte: bit 0 = InPoint, bit 1 = OutPoint, bit 2 = LoopCount.
 inline std::vector<std::uint8_t> soundInfoBytes(bool has_in_point, std::uint32_t in_point,
                                                 bool has_out_point, std::uint32_t out_point,
                                                 std::uint16_t loop_count) {
   BitWriter writer;
-  const std::uint8_t flags = static_cast<std::uint8_t>((has_in_point ? 0x02u : 0u) |
-                                                      (has_out_point ? 0x04u : 0u) |
-                                                      (loop_count > 1 ? 0x08u : 0u));
+  // SOUNDINFO: UB[2] reserved, SyncStop, SyncNoMultiple, HasEnvelope,
+  // HasLoops, HasOutPoint, HasInPoint (lowest bit).
+  const std::uint8_t flags = static_cast<std::uint8_t>((has_in_point ? 0x01u : 0u) |
+                                                      (has_out_point ? 0x02u : 0u) |
+                                                      (loop_count > 1 ? 0x04u : 0u));
   writer.u8(flags);
   if (has_in_point) {
     writer.u32(in_point);

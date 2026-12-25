@@ -130,7 +130,7 @@
       } catch (error) { /* fall through to the defaults */ }
     }
     // Preloaded movies win: tools/build_wasm.sh --preload-file puts them here.
-    var candidates = ['/hoshi1/main.swf', '/game/main.swf', '/main.swf'];
+    var candidates = ['/corpus/ogood.swf', '/hoshi1/main.swf', '/game/main.swf', '/main.swf'];
     for (var i = 0; i < candidates.length; ++i) {
       try {
         if (Module.FS.analyzePath(candidates[i]).exists) {
