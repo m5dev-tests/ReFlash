@@ -228,6 +228,10 @@ if(REFLASH_BUILD_TESTS AND REFLASH_BUILD_PLAYER)
 endif()
 
 if(REFLASH_BUILD_TESTS)
+add_executable(test_pacing tests/test_pacing.cpp)
+target_link_libraries(test_pacing PRIVATE reflash_core reflash_warnings)
+add_test(NAME pacing COMMAND test_pacing)
+
 add_executable(test_sanity tests/test_sanity.cpp)
 target_link_libraries(test_sanity PRIVATE reflash_core reflash_warnings)
 add_test(NAME sanity COMMAND test_sanity)

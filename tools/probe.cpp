@@ -5,7 +5,7 @@
 //
 // Commands: `tN` ticks N times (33 ms each), `move:X,Y`, `down:`, `up:`,
 // `click:X,Y` (move, press, release, then one tick), `frame` prints the root
-// frame, `tree` dumps the display list, `drawitems` dumps every drawn object
+// frame, `goto:N`/`gotos:N` jump the root playhead (play/stop), `tree` dumps the display list, `drawitems` dumps every drawn object
 // with its matrices and stage quad, `shot:FILE.ppm` writes the surface,
 // `scan` brute-forces screen hotspots, `wav:FILE` starts mixing audio into a
 // WAV, `warnings` prints the runtime's ActionScript warnings, `end` prints the
@@ -578,6 +578,16 @@ int main(int argc, char** argv) {
       dumpTexts(stage);
     } else if (command == "frame") {
       std::printf("root frame %u\n", static_cast<unsigned>(root_frame()));
+    } else if (command.rfind("goto:", 0) == 0 || command.rfind("gotos:", 0) == 0) {
+      // Jump the root playhead, then run one frame so placements and the
+      // frame script take effect. `goto:N` plays, `gotos:N` stops.
+      const bool play = command.rfind("gotos:", 0) != 0;
+      const int target = std::atoi(command.c_str() + (play ? 5 : 6));
+      const bool moved = play ? stage.root().gotoAndPlay(static_cast<std::uint16_t>(target))
+                              : stage.root().gotoAndStop(static_cast<std::uint16_t>(target));
+      tick();
+      std::printf("goto %d %s -> root frame %u\n", target, moved ? "ok" : "failed",
+                  static_cast<unsigned>(root_frame()));
     } else if (command.rfind("t", 0) == 0 && command.size() > 1 &&
                std::isdigit(static_cast<unsigned char>(command[1])) != 0) {
       const int count = std::atoi(command.c_str() + 1);

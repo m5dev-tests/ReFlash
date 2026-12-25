@@ -23,6 +23,10 @@ namespace reflash::host {
 
 namespace {
 
+/// Longest single wake-up the movie clock will believe. A background tab or a
+/// debugger pause must not fast-forward the timeline by seconds.
+constexpr double kMaxWakeMs = 250.0;
+
 #ifdef __EMSCRIPTEN__
 /// Puts the shared-object directory on IndexedDB.
 ///
@@ -37,7 +41,7 @@ void mountSharedObjectStore() {
     try {
       const root = UTF8ToString($0);
       const parts = root.split('/').filter(Boolean);
-      let path = '';
+      let path = "";
       for (const part of parts) {
         path += '/' + part;
         try { FS.mkdir(path); } catch (error) { /* already there */ }
@@ -252,6 +256,7 @@ bool SdlHost::open(std::string* error) {
                          ? options_.frame_rate
                          : std::max(1.0, static_cast<double>(movie_->frame_rate));
   samples_per_frame_ = static_cast<double>(audio::kSampleRate) / fps;
+  frame_clock_ = FrameClock(fps);
 
   if (options_.record_wav.has_value()) {
     // Recording pulls the audio itself, frame by frame, so the device stays
@@ -297,13 +302,16 @@ bool SdlHost::openAudio(std::string* error) {
   want.format = AUDIO_F32SYS;
   want.channels = audio::kChannels;
 #if defined(__EMSCRIPTEN__)
-  // WebAudio runs the queue in a ScriptProcessor; a larger block survives the
-  // browser's timer jitter between the 30 Hz frame pushes without underrunning.
-  want.samples = 2048;
+  // The browser's ScriptProcessor pulls: SDL asks for exactly the block it is
+  // about to play, so the mix can never run ahead of or behind the device.
+  want.samples = 1024;
+  want.callback = &SdlHost::audioCallback;
+  want.userdata = this;
+  audio_pull_ = true;
 #else
   want.samples = 1024;
-#endif
   want.callback = nullptr;  // queue API: the host pushes one frame at a time
+#endif
   audio_device_ = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
   if (audio_device_ == 0) {
     if (error != nullptr) {
@@ -449,7 +457,9 @@ void SdlHost::present() {
 void SdlHost::step() {
   stage_->advanceFrame();
   ++frames_advanced_;
-  pullAudio();
+  if (wav_.has_value()) {
+    pullAudio();
+  }
   runtime_->processAudio();
   if (options_.dump_frames.has_value()) {
     (void)dumpFrame();
@@ -477,6 +487,35 @@ void SdlHost::pullAudio() {
   if (audio_device_ != 0) {
     SDL_QueueAudio(audio_device_, audio_buffer_.data(),
                    static_cast<Uint32>(audio_buffer_.size() * sizeof(float)));
+  }
+}
+
+void SdlHost::audioCallback(void* userdata, std::uint8_t* stream, int length) {
+  auto* self = static_cast<SdlHost*>(userdata);
+  const auto frames = static_cast<std::size_t>(length) / (sizeof(float) * audio::kChannels);
+  self->mixer_.mix(reinterpret_cast<float*>(stream), frames);
+}
+
+void SdlHost::pumpAudio(double delta_ms) {
+  if (audio_device_ == 0 || audio_pull_) {
+    return;
+  }
+  if (samples_per_frame_ <= 0.0) {
+    return;
+  }
+  const auto frame_bytes = static_cast<Uint32>(sizeof(float) * audio::kChannels);
+  for (int guard = 0; guard < 8; ++guard) {
+    const auto queued = static_cast<std::size_t>(SDL_GetQueuedAudioSize(audio_device_)) / frame_bytes;
+    const auto frames = audio_pump_.want(delta_ms, queued);
+    if (frames == 0) {
+      return;
+    }
+    audio_buffer_.resize(frames * audio::kChannels);
+    mixer_.mix(audio_buffer_.data(), frames);
+    SDL_QueueAudio(audio_device_, audio_buffer_.data(),
+                   static_cast<Uint32>(audio_buffer_.size() * sizeof(float)));
+    // Only the first block of a wake-up is due to this wake-up's time.
+    delta_ms = 0.0;
   }
 }
 
@@ -555,18 +594,33 @@ void SdlHost::tick() {
 
   const auto now = std::chrono::steady_clock::now();
   if (!paused_ || step_once_) {
-    const double delta_ms =
+    double delta_ms =
         std::chrono::duration<double, std::milli>(now - last_frame_).count();
     last_frame_ = now;
+    // A wake-up can be arbitrarily late (background tab, GC pause, a slow
+    // first frame); never hand the runtime more than that in one go.
+    if (!(delta_ms > 0.0)) {
+      delta_ms = 0.0;
+    }
+    delta_ms = std::min(delta_ms, kMaxWakeMs);
     runtime_->advance(delta_ms);
-    step();
-    if (options_.max_frames != 0 && frames_advanced_ >= options_.max_frames) {
-      quit_ = true;
+    // The movie runs at its own frame rate, not at the host's wake-up rate.
+    const int steps = step_once_ ? std::max(1, frame_clock_.steps(delta_ms))
+                                 : frame_clock_.steps(delta_ms);
+    for (int i = 0; i < steps; ++i) {
+      step();
+      if (options_.max_frames != 0 && frames_advanced_ >= options_.max_frames) {
+        quit_ = true;
+        break;
+      }
+      if (options_.loop && stage_->root().currentFrame() >= stage_->root().totalFrames()) {
+        stage_->root().gotoAndPlay(1);
+      }
     }
-    if (options_.loop && stage_->root().currentFrame() >= stage_->root().totalFrames()) {
-      stage_->root().gotoAndPlay(1);
+    pumpAudio(delta_ms);
+    if (steps > 0) {
+      updateTitle();
     }
-    updateTitle();
   }
   step_once_ = false;
 
@@ -599,9 +653,9 @@ void SdlHost::tick() {
 int SdlHost::run() {
   const double fps = options_.frame_rate > 0.0 ? options_.frame_rate
                                                : std::max(1.0, static_cast<double>(movie_->frame_rate));
-  const auto frame_time = std::chrono::duration<double>(1.0 / fps);
+  [[maybe_unused]] const auto frame_time = std::chrono::duration<double>(1.0 / fps);
   last_frame_ = std::chrono::steady_clock::now();
-  auto next_frame = last_frame_;
+  [[maybe_unused]] auto next_frame = last_frame_;
 
 #ifdef __EMSCRIPTEN__
   // The browser owns the frame clock: requestAnimationFrame drives tick() and

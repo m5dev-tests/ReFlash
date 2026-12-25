@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "avm/avm1/clip.h"
+#include "host/pacing.h"
 #include "media/audio.h"
 #include "render/displaylist.h"
 #include "render/sw/backend_sw.h"
@@ -98,8 +99,12 @@ class SdlHost {
   void present();
   /// Opens the SDL audio device (skipped when recording or with --no-audio).
   bool openAudio(std::string* error);
-  /// Mixes the audio that belongs to the frame just advanced.
+  /// Mixes the audio that belongs to the frame just advanced (recording path).
   void pullAudio();
+  /// Mixes audio for the device, paced by elapsed wall-clock time.
+  void pumpAudio(double delta_ms);
+  /// SDL audio callback: the device pulls, so it can never starve or drift.
+  static void audioCallback(void* userdata, std::uint8_t* stream, int length);
   /// Writes the current stage surface as a binary PPM.
   bool dumpFrame();
   void closeAudio();
@@ -124,7 +129,7 @@ class SdlHost {
   bool quit_{false};
   bool paused_{false};
   bool step_once_{false};
-  bool dragging_{false};
+  [[maybe_unused]] bool dragging_{false};
   /// Timestamp of the previous tick, for the frame delta handed to the runtime.
   std::chrono::steady_clock::time_point last_frame_{};
   BackendSW backend_;
@@ -143,6 +148,12 @@ class SdlHost {
   /// Exact samples per tick; fractional so 24/30 fps stay in sync over time.
   double samples_per_frame_{0.0};
   std::size_t audio_frames_pulled_{0};
+  /// Movie frames and audio samples are produced from wall-clock time so the
+  /// player runs at the movie's frame rate whatever the host wake-up rate is.
+  FrameClock frame_clock_{0.0};
+  /// True when SDL pulls audio from audioCallback() instead of the queue API.
+  bool audio_pull_{false};
+  AudioPump audio_pump_{audio::kSampleRate, audio::kChannels};
   std::vector<float> audio_buffer_;
   std::size_t frames_dumped_{0};
   bool audio_failed_{false};
