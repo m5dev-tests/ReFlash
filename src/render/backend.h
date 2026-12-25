@@ -34,17 +34,16 @@ struct Mat2D {
 
   float determinant() const noexcept { return a * d - b * c; }
 
-  /// AVM1 scripts can leave NaN in `_x`, `_y` or `_xscale`, and NaN compares
-  /// unequal to everything, so it slips through the determinant check below.
+  /// AVM1 scripts can leave NaN in `_x`, `_y` or `_xscale`; the draw walk uses
+  /// this to skip such objects. `inverse()` deliberately does not: Flash Player
+  /// inverts NaN and infinite matrices instead of treating them as singular
+  /// (ruffle-rs/ruffle#25154), so the inverse stays non-finite.
   bool isFinite() const noexcept {
     return std::isfinite(a) && std::isfinite(b) && std::isfinite(c) && std::isfinite(d) &&
            std::isfinite(tx) && std::isfinite(ty);
   }
 
   std::optional<Mat2D> inverse() const noexcept {
-    if (!isFinite()) {
-      return std::nullopt;
-    }
     const float det = determinant();
     if (det == 0.0f) {
       return std::nullopt;

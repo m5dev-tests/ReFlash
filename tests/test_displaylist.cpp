@@ -848,7 +848,11 @@ void testNonFiniteTransformIsSkipped() {
   nan_transform.tx = std::nanf("");
   shape->setTransform(nan_transform);
   CHECK(!shape->transform().isFinite());
-  CHECK(!shape->transform().inverse().has_value());
+  // Flash Player inverts a NaN matrix rather than calling it singular, so the
+  // inverse exists and stays non-finite.
+  const auto nan_inverse = shape->transform().inverse();
+  CHECK(nan_inverse.has_value());
+  CHECK(nan_inverse && !nan_inverse->isFinite());
   CHECK(!reflash::hitTestContent(*shape, Mat2D{}, reflash::Vec2{50.0f, 50.0f}));
 
   reflash::BackendSW backend;
