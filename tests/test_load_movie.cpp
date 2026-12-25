@@ -508,6 +508,73 @@ void testLoadedMovieRootScope() {
   std::filesystem::remove_all(dir, error);
 }
 
+/// hoshi1 re-enters a stage by calling `mc_stg.loadMovie("stg_1.swf")` a second
+/// time on the same clip. The reload must re-adopt the timeline cleanly: the new
+/// frame-1 placement replaces the old children (no stale duplicate left over)
+/// and the artwork keeps drawing (no white screen).
+void testLoadMovieTwiceReloads() {
+  const auto dir = std::filesystem::temp_directory_path() / "reflash-loadtwice";
+  std::error_code error;
+  std::filesystem::remove_all(dir, error);
+  std::filesystem::create_directories(dir);
+  writeFile(dir / "child.swf", childMovie(2, "child frame1", "childVar"));
+
+  std::vector<std::uint8_t> script;
+  const auto load = [&script]() {
+    callMethod(script, pathPusher("_root", {"mc_stg"}), "loadMovie",
+               {actionPushStrings({"child.swf"})});
+  };
+  load();
+  tracePath(script, "_root", {"mc_stg", "childVar"});
+  load();
+  tracePath(script, "_root", {"mc_stg", "childVar"});
+
+  Harness harness{parentMovie(script), dir};
+  CHECK(harness.ok());
+  if (!harness.ok()) {
+    return;
+  }
+  harness.runtime->runFrameActions(harness.stage->root(), harness.movie->frames[0]);
+
+  CHECK(harness.runtime->warnings().empty());
+  for (const auto& warning : harness.runtime->warnings()) {
+    std::fprintf(stderr, "    %s\n", warning.c_str());
+  }
+  CHECK(harness.runtime->loadedMovieCount() == 2);
+
+  const auto& traces = harness.runtime->traceLog();
+  const std::vector<std::string> expected{"child frame1", "7", "child frame1", "7"};
+  CHECK(traces == expected);
+  if (traces != expected) {
+    for (const auto& trace : traces) {
+      std::fprintf(stderr, "    trace: %s\n", trace.c_str());
+    }
+  }
+
+  DisplayObject* clip = harness.stage->root().childAt(0);
+  CHECK(clip != nullptr);
+  if (clip != nullptr) {
+    auto* movie_clip = static_cast<MovieClipObject*>(clip);
+    CHECK(movie_clip->totalFrames() == 2);
+    // Re-adoption replaces the placed child instead of stacking a second copy.
+    CHECK(movie_clip->childCount() == 1);
+  }
+
+  // The reloaded timeline still draws its artwork; a white stage would fail here.
+  reflash::BackendSW backend;
+  harness.stage->render(backend);
+  const auto pixel = harness.stage->surface().getPixel(10, 10);
+  CHECK(pixel.r == kRed.r && pixel.g == kRed.g && pixel.b == kRed.b);
+  CHECK(pixel.a == 255);
+
+  harness.stage->advanceFrame();
+  harness.stage->render(backend);
+  CHECK(harness.runtime->warnings().empty());
+  harness.stage->releaseTextures(backend);
+
+  std::filesystem::remove_all(dir, error);
+}
+
 }  // namespace
 
 int main() {
@@ -517,6 +584,7 @@ int main() {
   testMissingMovieWarns();
   testLoaderHookSuppliesBytes();
   testLoadedMovieRootScope();
+  testLoadMovieTwiceReloads();
 
   if (g_failures == 0) {
     std::printf("load_movie: all checks passed\n");
