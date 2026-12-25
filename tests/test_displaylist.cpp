@@ -818,6 +818,64 @@ void testLoopKeepsTimelineInstancesAndDropsAttachedOnes() {
   CHECK(clip->childCount() == 1);   // frame 2's block and the attached clip are gone
 }
 
+// 9. A clip left with a NaN transform must not reach the rasteriser. stg_1's
+//    star reads a `dx` the movie never defines, so `_x` becomes NaN; Flash
+//    draws nothing for it, while a NaN matrix would otherwise be floored into
+//    pixel coordinates.
+void testNonFiniteTransformIsSkipped() {
+  auto tags = reflash::test::tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, toSwfColor(kWhite));
+  PlaceSpec placed;
+  placed.depth = 1;
+  placed.character_id = 2;
+  reflash::test::appendTags(tags, reflash::test::tagPlaceObject2(placed));
+  reflash::test::appendTags(tags, reflash::test::tagShowFrame());
+
+  const auto bytes = reflash::test::buildMovie(swf::Rect{0, 3200, 0, 3200}, 24.0f, 1, tags);
+  Loaded loaded;
+  if (!loadMovie(bytes, loaded)) {
+    return;
+  }
+  Stage stage(*loaded.movie);
+  stage.setBackgroundColor(reflash::kTransparent);
+  CHECK(stage.root().childCount() == 1);
+  auto* shape = stage.root().childAt(0);
+  CHECK(shape != nullptr && shape->isShape());
+  if (shape == nullptr) {
+    return;
+  }
+
+  Mat2D nan_transform;
+  nan_transform.tx = std::nanf("");
+  shape->setTransform(nan_transform);
+  CHECK(!shape->transform().isFinite());
+  CHECK(!shape->transform().inverse().has_value());
+  CHECK(!reflash::hitTestContent(*shape, Mat2D{}, reflash::Vec2{50.0f, 50.0f}));
+
+  reflash::BackendSW backend;
+  reflash::TextureCache textures;
+  std::vector<reflash::DrawItem> items;
+  reflash::RenderContext context;
+
+  // The draw walk drops it: no item, so nothing reaches the rasteriser.
+  reflash::collectDrawItems(*shape, stage.movie().characters, Mat2D{}, reflash::ColorTransform{},
+                            1.0f, textures, backend, items, &context);
+  CHECK(items.empty());
+
+  stage.render(backend);
+  CHECK(stage.surface().getPixel(50, 50).a == 0);
+
+  // A finite transform draws the square as usual.
+  shape->setTransform(Mat2D{});
+  items.clear();
+  reflash::collectDrawItems(*shape, stage.movie().characters, Mat2D{}, reflash::ColorTransform{},
+                            1.0f, textures, backend, items, &context);
+  CHECK(items.size() == 1);
+  stage.render(backend);
+  CHECK(stage.surface().getPixel(50, 50).a == 255);
+  stage.releaseTextures(backend);
+  textures.release(backend);
+}
+
 int main() {
   std::printf("display list tests\n");
   testTagParsing();
@@ -828,6 +886,7 @@ int main() {
   testPixelScale();
   testSymbolClassScript();
   testLoopKeepsTimelineInstancesAndDropsAttachedOnes();
+  testNonFiniteTransformIsSkipped();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);

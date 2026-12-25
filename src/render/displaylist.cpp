@@ -895,6 +895,9 @@ bool hitTestContent(const DisplayObject& object, const Mat2D& parent_world, Vec2
     return false;
   }
   const Mat2D world = parent_world * object.transform();
+  if (!world.isFinite()) {
+    return false;
+  }
   if (object.isShape()) {
     const auto* dictionary = object.dictionary();
     if (dictionary == nullptr) {
@@ -1762,6 +1765,12 @@ void collectDrawItems(const DisplayObject& object, const CharacterDictionary& ch
   // included, so `world` is the object-to-stage transform and needs no zoom of
   // its own.
   const Mat2D world = parent_transform * object.transform();
+  if (!world.isFinite()) {
+    // A movie can leave NaN in _x/_y (stg_1's star reads an unset `dx`); Flash
+    // draws nothing for such an object, and a NaN matrix would otherwise reach
+    // the rasteriser's bounding box.
+    return;
+  }
   const ColorTransform color = concatColorTransforms(parent_color, object.colorTransform());
   if (color.mul_a <= 0.0f) {
     return;

@@ -34,7 +34,17 @@ struct Mat2D {
 
   float determinant() const noexcept { return a * d - b * c; }
 
+  /// AVM1 scripts can leave NaN in `_x`, `_y` or `_xscale`, and NaN compares
+  /// unequal to everything, so it slips through the determinant check below.
+  bool isFinite() const noexcept {
+    return std::isfinite(a) && std::isfinite(b) && std::isfinite(c) && std::isfinite(d) &&
+           std::isfinite(tx) && std::isfinite(ty);
+  }
+
   std::optional<Mat2D> inverse() const noexcept {
+    if (!isFinite()) {
+      return std::nullopt;
+    }
     const float det = determinant();
     if (det == 0.0f) {
       return std::nullopt;
