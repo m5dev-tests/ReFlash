@@ -744,6 +744,149 @@ void testHoshiAssets() {
 
 }  // namespace
 
+/// Two consecutive SoundStreamBlocks from a real clip (allah1.swf, whose
+/// SoundStreamHead2 declares MP3 at 44.1 kHz stereo). The bytes are inlined so
+/// the regression reproduces without shipping the movie.
+const char* const kStreamBlockHex[] = {
+    "80040000fffb60640000018c1cd88518600000000d20a000010fccc975b98c000000003483000000f040000000108788"
+    "8cfda21dddddc3818b00004444444773fe22018181818181be80606060f83e1f0c72e7ff50260f83e1ffc7e3f1f8fc7e"
+    "7f3f9fd7f7800006e0662214261e53e620818840d2b84ded7b2ab347202d1e0e5028a5cc57dab5b5138530eb125df74c"
+    "ad0f9cf614d523d451faffddb1c4ec119951af85d8c8533645572b9dcb4f23a2f7c42b5a6a4e7b8318b59775f8ffcb63"
+    "98bdd7589bed0456a79163336ff2ef79876f95b16de9fb168011040013a0089e450a79e6d12194d5e0b03e9f10cea6e5"
+    "058f7746a8b9521eedebb78eeda558beb10c80ba4a319f18df",
+    "800d0000fffb30641880f21b3259d73cc00000000d20e000010a68bd67a7a4c99000003480000004f3c1ad52e47c6ff8"
+    "9b373bb3353e56d5551fb0001800220129700c49a8a658a6e50c93440d012127e29114fc47037d62d2258fd4e68c95bd"
+    "cf93dd0ff68d2839c7f84c36114dc6a8f02266e617886b334b37e99514864641dac8930107bff148b9c5b62378a5c000"
+    "000090162bb326587728198d27cdec72fffb40640902f2762fd8c9ef626000000d200000010a6cc96746312b80000034"
+    "8000000447b1deef5a4e968d37ecd171fb54fac1d1252cb3b3ab1bf3cbf611b1a9d429a53629794be8f2870b1e74de91"
+    "e451ada47599d58cdef15ef8c38fb94623100023000ec3680c532195c11167c617bb7b9fa36e6e23479a87b3f2d64ba3"
+    "91aa8d37f99dac7eaa0280344b66580410c8d302a44080500381b2304d86c8986d1a35dbb7fc3a464e74d3048820f618"
+    "27ffc8cd2aa0fffb50640080f25c31db612962e000000d200000010b94bf658c3d298800003480000004005006080404"
+    "d38c450384892230f98d3efc554f607b3108fb5b775efa1259d8a3ed56313ef5a23976b1a7281b5cbeec08ddd4a5f529"
+    "938560f579aba4ebf4de6361eb6c4ff65b72667e280000002000602bf80ebba02001cf6944de2fbbee6f1bf6d45f07e3"
+    "13c7e9eb35c21de7b2c2a95394dea5b1b2862a9399877830551da8321915052ca00c1f172745342cc8b24f510a10f8b7"
+    "7b6dea27b37a753ff48d7dc657ec7074b25580010321",
+    "800d0000fffb40640200f1e82edef1e31a6a00000d2000000108e8a57327a5298800003480000004002645007d8ceac5"
+    "1065ab34c01048246089b25aa06ea317a15c3ac5cc198f5ea873a0f7c10b72342859b39182515cea7da6ab2f294077c5"
+    "45801002016031bcd8dd78a515d2ea202c08d04cf147327f3098363a8f7e7ace4ba7880e33719c5f2b58aecf4a9a7926"
+    "8306c8f54f7294271a911d42b6e79fce2c232e177d3b240355d5c4dc72b69b88008774178f0135b6b9e5fffb20640880"
+    "f1b22ce6e8c61a6e00000d2000000106844b9fa1186738000034800000044efe0892ddffdfb9ea2f7198ff2bfcbf4f81"
+    "ab435d13a488f4d1e5dd68421070510f7736b77d8ecd1dd236db00057831de1104980c2705885bf647b23649832c4a98"
+    "4167fee2fefe7bc6383baf7b00edec18e1de1c748f7ffe2ab182282afffb30640200f1902c60e0c81a6800000d200000"
+    "010690b1a3a32049b000003480000004f250047e7872f941ad44a72b0497a38ef8ae86fab5a1871ce40f982f338f44e7"
+    "014ea73bfb37e5795cd20dc9d1aafecb2b77dae390017d88a51850c27420bd5149553f5ea2e2d1cacdc03b05911a9cda"
+    "bab2154745bafc96a7219dcf488782244ab98adc98931586da0ea916e880117240b86b61077dcff3",
+    "800d0000fffb20640a80f18e1cde01a9325000000d2000000106346381a308670800003480000004f7915b953eabff74"
+    "ee0a95a06b72c381236a2575c0f1d1340732b3f6aa0400043648524006f7a4c046942e52e04ee1049765b07ea178546d"
+    "9b87e67a86380ad58b8cf75bdccc5d6e23f673faefde55ce34e476b69b8c00f500080c3208f6fffb20640780f19329e4"
+    "e8432a6e00000d20000001063cab8ba18ca9b800003480000004392b02dacd858b8551b635f5646337a36d3ba0cbb3bd"
+    "7c76c95323d4b062d85b92f06e59425a69b4d251000ca0701d1cfc6d6a8b4323225239f0b0a9dcc654569b753948938a"
+    "9a6f3772f44454e52a03c14def18fa15ce372b76b69c8001fffb30640400f1772364e846125e00000d20000001076cc1"
+    "7ba62069a0000034800000046826017393052900804dd6b5cb5bed7ede6ccdd2f5dd111ad11ebf72c6c8f2e0e1e72f1f"
+    "efad2b9b01a01a44271803679c060bb1b55516084dc260588b17194c75f3c3bb25714cba72383a080e56f1d1df4f37b0"
+    "1bc28ce6e6a7699ddbaa7acc445a15fa133172d665b0002797992fd3afb7072204022d18",
+    "800d0000fffb20640a80f1bb25e269252a5a00000d2000000106dcc39fa2a469b8000034800000043b65d1aa51631807"
+    "453a7d0e55841f3d4699f7d96c6332888f6c2e5b94788c1cc958d9c2de96db1b718000cd53e41fbbcc91add48579893b"
+    "fbfe936f4841277273dfe2fe1e5b0f5fe9fc3f742a7f8c7c3f3a5184bc0c928c6515f60b7596fffb30640200f19626e7"
+    "e8682a5c00000d20000001065cbba7e19449b80000348000000436a36c001df062ef1864247d134d8d08abb76e2fe5f0"
+    "8ea6cfefaba565551e851a7796ccb228a5061f1275b8bc026e154d9999596492440013726e008c624e5ce651a05684c5"
+    "093752d463ed93a3abb3a9d364cc8ef539fedbbbb253e56720ad993aaa08ec9275dc002c10c24ce042ea5364a9b0b084"
+    "903ffffb20640b00f1b22de4e0461a6e00000d200000010750bb75a4a469880000348000000491e6cff1e321939ffc63"
+    "22276a5c5588ca62926abfffc69b70197f56815190ca2001a6ca4d055b0018950e16d916292d7b4c96cc3901d4f1f953"
+    "d7faf26a68a58df176d4969168c554b6897c782dd4a5b164a17ccfffaa287a4d6ec280db",
+    "800d0000fffb40640180f1f42e5de9891a6a00000d20000001092ca765a7bd69880000348000000452165cb0002ddd78"
+    "f1663861f68f10f13e2ea10ad2386daba8fb5bc721783bed7f232a204701b8b079d335e7f0d2aec543e1488e17461ed1"
+    "371ac0c800000008001740095cb08b4ca8b6b035c9a2e36ce8d91ea7658f0822e1ac292078de2ee0665f35f5eaad5ef9"
+    "66b1f04a12aab8ea6a07d54d69a76ffe9c939d7f0ee697dddd78219689c00000000c60071850875a1693fffb4064068c"
+    "f2982f58d1ec7a6200000d200000010958bd6247bda9800000348000000434c07c47463a0a92941007c3db9807078584"
+    "df442827e65e83cbf58e1eb59aeffbbc609053cc56355929751a4b7cfc408f6c7acfbddf3ffb45c7c5bea4a4ce2f3c0a"
+    "de212655002c08b8c9d096539e02ee6021322c6961e1bf2e62041d955ebd1710718feb78f464b59064d68be6262c3d80"
+    "37c904c6b05b98e0f44d37279ba7734653569576a3ad17aa8accee7cfb3a51c0fffb60640086f32f32564b1892e00000"
+    "0d200000010efcc94e0ce30b8000003480000004000000201565ed3c7596154ac0c42df0f229171c6e1d82d06999a2b3"
+    "a212e8699f4b29353f9dbe7c3f189c8c5fd4fd34b6ff72ee1424c11426c7184145216f04202861a62ca2285626094271"
+    "4a2814cb278be74a2e7dd95313149d34bcfa19f75a0797acbf21aedcc6584d56e0152c46a1f06a20bf69ff0cb6776506"
+    "d59d478bfe4ae6dd4a92122748e441ce4db8e3b8cc242d698b4e44e0d65318854be4979bbbeadeb0c1c1889007488c91"
+    "a02a53ae187b1f45e4ef44eec01450cd34a63516771c685c727f917cf54f228dcff778650fe59e5852d04924d8fd0c5e"
+    "79c8100809",
+};
+
+std::vector<std::vector<std::uint8_t>> streamBlocks() {
+  std::vector<std::vector<std::uint8_t>> blocks;
+  for (const char* hex : kStreamBlockHex) {
+    std::vector<std::uint8_t> bytes;
+    for (std::size_t i = 0; hex[i] != 0 && hex[i + 1] != 0; i += 2) {
+      bytes.push_back(static_cast<std::uint8_t>(std::stoul(std::string(hex + i, 2), nullptr, 16)));
+    }
+    blocks.push_back(std::move(bytes));
+  }
+  return blocks;
+}
+
+std::size_t leadingSilenceFrames(const audio::Sound& sound) {
+  std::size_t frames = 0;
+  while (frames < sound.frames() && sound.samples[frames * audio::kChannels] == 0.0f &&
+         sound.samples[frames * audio::kChannels + 1] == 0.0f) {
+    ++frames;
+  }
+  return frames;
+}
+
+void testStreamDecoderKeepsReservoir() {
+  std::printf("StreamDecoder keeps the MP3 reservoir across blocks\n");
+  const auto blocks = streamBlocks();
+  CHECK(blocks.size() == 6);
+  swf::SoundStreamHead head;
+  head.format = swf::SoundFormat::Mp3;
+  head.sample_rate = 44100;
+  head.is_16_bit = true;
+  head.is_stereo = true;
+  head.sample_count = 3675;
+
+  audio::StreamDecoder stream{head};
+  std::size_t total = 0;
+  std::size_t worst_silence = 0;
+  std::size_t blocks_with_audio = 0;
+  for (std::size_t i = 0; i < blocks.size(); ++i) {
+    audio::Sound part;
+    CHECK(stream.decode(blocks[i], part));
+    total += part.frames();
+    if (part.frames() > 0) {
+      ++blocks_with_audio;
+      if (i > 0) {
+        worst_silence = std::max(worst_silence, leadingSilenceFrames(part));
+      }
+    }
+  }
+  std::printf("  one decoder: %zu frames over %zu blocks, worst leading silence %zu\n", total,
+              blocks_with_audio, worst_silence);
+  CHECK(blocks_with_audio >= 4);
+  CHECK(total > 10000);
+  CHECK(worst_silence < 200);
+
+  // Restarting the decoder on every block throws the bit reservoir away, which
+  // costs samples with libmpg123 (it emits a silent head per block) and corrupts
+  // the first frames with minimp3. Both lose ground against one decoder.
+  std::size_t restarted_total = 0;
+  std::size_t restarted_silence = 0;
+  for (const auto& block : blocks) {
+    audio::StreamDecoder fresh{head};
+    audio::Sound part;
+    CHECK(fresh.decode(block, part));
+    restarted_total += part.frames();
+    restarted_silence = std::max(restarted_silence, leadingSilenceFrames(part));
+  }
+  std::printf("  restarted per block: %zu frames, worst leading silence %zu\n", restarted_total,
+              restarted_silence);
+  CHECK(restarted_total <= total);
+
+  // reset() starts a new stream rather than replaying buffered bytes.
+  audio::Sound after_reset;
+  stream.reset();
+  CHECK(stream.decode(blocks[3], after_reset));
+  CHECK(stream.decode(blocks[4], after_reset));
+  CHECK(after_reset.frames() > 0);
+}
+
 int main() {
   testPcmDecode();
   testResample();
@@ -758,6 +901,7 @@ int main() {
   testWavWriter();
   testStartSoundTag();
   testSoundInfoFlags();
+  testStreamDecoderKeepsReservoir();
   testStreamBlockTag();
   testAvm1SoundObject();
   testButtonSounds();

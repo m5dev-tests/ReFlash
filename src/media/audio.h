@@ -40,6 +40,31 @@ struct DecodeResult {
 /// Decodes a DefineSound payload (PCM, SWF ADPCM or MP3) to 44.1 kHz stereo.
 DecodeResult decodeDefineSound(const swf::DefineSound& sound);
 
+/// Decodes a movie's SoundStreamBlocks in order.
+///
+/// Decoding each block with a fresh MP3 decoder restarts it mid-stream: the
+/// first frame it emits is silence (the bit reservoir has nothing to reference)
+/// and the music that frame carries is lost, so a block decodes to a silent
+/// head followed by a truncated tail. One decoder per stream keeps the reservoir
+/// intact and yields the block's real samples, which is what makes streaming
+/// audio continuous instead of stuttering every frame.
+class StreamDecoder {
+ public:
+  explicit StreamDecoder(const swf::SoundStreamHead& head);
+  ~StreamDecoder();
+  StreamDecoder(const StreamDecoder&) = delete;
+  StreamDecoder& operator=(const StreamDecoder&) = delete;
+
+  /// Appends the samples `block` adds to `out`; false when the block is unusable.
+  bool decode(std::span<const std::uint8_t> block, Sound& out);
+  /// Drops decoder state so the next block starts a new stream.
+  void reset();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 /// Decodes one SoundStreamBlock for the given stream head.
 DecodeResult decodeStreamBlock(const swf::SoundStreamHead& head,
                                std::span<const std::uint8_t> block);

@@ -456,6 +456,185 @@ DecodeResult decodeStreamBlock(const swf::SoundStreamHead& head,
   }
 }
 
+namespace {
+
+/// A SoundStreamBlock starts with two bytes that are not part of the bitstream
+/// (the seek count, then zeros in the files real encoders write), so the MP3
+/// data begins at the first sync word.
+std::span<const std::uint8_t> streamMp3Payload(std::span<const std::uint8_t> block, int* seek) {
+  *seek = 0;
+  if (block.size() < 4) {
+    return {};
+  }
+  const auto raw = static_cast<std::uint16_t>(block[0]) |
+                   (static_cast<std::uint16_t>(block[1]) << 8);
+  *seek = std::max(static_cast<int>(static_cast<std::int16_t>(raw)), 0);
+  auto data = block.subspan(2);
+  std::size_t skip = 0;
+  while (skip + 1 < data.size() && !(data[skip] == 0xFF && (data[skip + 1] & 0xE0) == 0xE0)) {
+    ++skip;
+  }
+  return data.subspan(skip);
+}
+
+}  // namespace
+
+struct StreamDecoder::Impl {
+  swf::SoundStreamHead head;
+  bool first = true;
+#if defined(REFLASH_HAVE_MPG123)
+  mpg123_handle* handle = nullptr;
+#else
+  mp3dec_t decoder{};
+  /// The stream bytes minimp3 has not consumed yet. Frames reference up to 511
+  /// bytes of earlier data through the bit reservoir, so the buffer keeps a
+  /// window of already-consumed bytes in front of the current frame.
+  std::vector<std::uint8_t> pending;
+  std::size_t offset = 0;
+  int rate = kSampleRate;
+#endif
+};
+
+StreamDecoder::StreamDecoder(const swf::SoundStreamHead& head) : impl_(std::make_unique<Impl>()) {
+  impl_->head = head;
+#if !defined(REFLASH_HAVE_MPG123)
+  mp3dec_init(&impl_->decoder);
+#endif
+#if defined(REFLASH_HAVE_MPG123)
+  if (head.format == swf::SoundFormat::Mp3) {
+    static std::once_flag init_once;
+    std::call_once(init_once, [] { (void)mpg123_init(); });
+    int error = MPG123_OK;
+    impl_->handle = mpg123_new(nullptr, &error);
+    if (impl_->handle != nullptr) {
+      mpg123_format_none(impl_->handle);
+      (void)mpg123_format(impl_->handle, kSampleRate, MPG123_STEREO | MPG123_MONO,
+                          MPG123_ENC_FLOAT_32);
+      (void)mpg123_open_feed(impl_->handle);
+    }
+  }
+#endif
+}
+
+StreamDecoder::~StreamDecoder() {
+#if defined(REFLASH_HAVE_MPG123)
+  if (impl_ != nullptr && impl_->handle != nullptr) {
+    mpg123_delete(impl_->handle);
+  }
+#endif
+}
+
+void StreamDecoder::reset() {
+  impl_->first = true;
+#if defined(REFLASH_HAVE_MPG123)
+  if (impl_->handle != nullptr) {
+    (void)mpg123_close(impl_->handle);
+    (void)mpg123_open_feed(impl_->handle);
+  }
+#else
+  mp3dec_init(&impl_->decoder);
+  impl_->pending.clear();
+  impl_->offset = 0;
+#endif
+}
+
+bool StreamDecoder::decode(std::span<const std::uint8_t> block, Sound& out) {
+  if (impl_->head.format != swf::SoundFormat::Mp3) {
+    // PCM and ADPCM blocks are self-contained, so a fresh decode is exact.
+    auto decoded = decodeStreamBlock(impl_->head, block);
+    if (!decoded.ok()) {
+      return false;
+    }
+    out.samples.insert(out.samples.end(), decoded.sound.samples.begin(),
+                       decoded.sound.samples.end());
+    return true;
+  }
+  int seek = 0;
+  const auto data = streamMp3Payload(block, &seek);
+  if (data.empty()) {
+    return false;
+  }
+  std::vector<float> decoded;
+#if defined(REFLASH_HAVE_MPG123)
+  if (impl_->handle == nullptr) {
+    return false;
+  }
+  if (mpg123_feed(impl_->handle, data.data(), data.size()) != MPG123_OK) {
+    return false;
+  }
+  std::vector<unsigned char> buffer(8192);
+  for (;;) {
+    std::size_t done = 0;
+    const int status = mpg123_read(impl_->handle, buffer.data(), buffer.size(), &done);
+    if (done > 0) {
+      const auto* samples = reinterpret_cast<const float*>(buffer.data());
+      decoded.insert(decoded.end(), samples, samples + done / sizeof(float));
+    }
+    if (status == MPG123_OK || status == MPG123_NEW_FORMAT) {
+      if (done == 0) {
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+#else
+  impl_->pending.insert(impl_->pending.end(), data.begin(), data.end());
+  std::vector<std::int16_t> pcm;
+  for (;;) {
+    if (impl_->offset >= impl_->pending.size()) {
+      break;
+    }
+    mp3d_sample_t frame[MINIMP3_MAX_SAMPLES_PER_FRAME];
+    mp3dec_frame_info_t info{};
+    const int samples = mp3dec_decode_frame(
+        &impl_->decoder, impl_->pending.data() + impl_->offset,
+        static_cast<int>(impl_->pending.size() - impl_->offset), frame, &info);
+    if (info.frame_bytes <= 0) {
+      break;  // the block ends mid-frame; the rest arrives with the next one
+    }
+    impl_->offset += static_cast<std::size_t>(info.frame_bytes);
+    if (samples <= 0) {
+      continue;
+    }
+    const int channels = info.channels > 0 ? info.channels : kChannels;
+    if (info.hz > 0) {
+      impl_->rate = info.hz;
+    }
+    pcm.insert(pcm.end(), frame, frame + static_cast<std::size_t>(samples) * channels);
+  }
+  // Drop the consumed window but keep the bytes the reservoir may still cite.
+  constexpr std::size_t kReservoirWindow = 2048;
+  if (impl_->offset > kReservoirWindow * 2) {
+    const std::size_t keep_from = impl_->offset - kReservoirWindow;
+    impl_->pending.erase(impl_->pending.begin(),
+                         impl_->pending.begin() + static_cast<std::ptrdiff_t>(keep_from));
+    impl_->offset -= keep_from;
+  }
+  if (!pcm.empty()) {
+    decoded = resampleTo44100(pcm, kChannels, impl_->rate);
+  }
+#endif
+  if (impl_->first) {
+    // The block that starts a stream carries the decoder's start-up delay here,
+    // which is at most one MPEG-1 Layer III frame. Anything larger is a stream
+    // position: skipping that much would throw away real audio.
+    constexpr int kMaxStartDelay = 1152;
+    impl_->first = false;
+    if (seek <= kMaxStartDelay) {
+      const auto skip =
+          std::min<std::size_t>(static_cast<std::size_t>(seek) * kChannels, decoded.size());
+      decoded.erase(decoded.begin(), decoded.begin() + static_cast<std::ptrdiff_t>(skip));
+    }
+  }
+  if (decoded.empty()) {
+    return true;
+  }
+  limitPeak(decoded);
+  out.samples.insert(out.samples.end(), decoded.begin(), decoded.end());
+  return true;
+}
+
 // --- AudioMixer -------------------------------------------------------------
 
 AudioMixer::SoundPtr AudioMixer::soundFor(const swf::DefineSound& definition) {

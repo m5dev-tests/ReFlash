@@ -2646,30 +2646,44 @@ void Runtime::playFrameSounds(MovieClipObject& clip, const swf::TimelineFrame& f
   if (!frame.stream_block.has_value()) {
     return;
   }
+  pumpStreamAudio(clip, clip.currentFrame());
+}
+
+void Runtime::pumpStreamAudio(MovieClipObject& clip, std::uint16_t frame_number) {
+  if (mixer_ == nullptr) {
+    return;
+  }
   const MovieDefinition* movie = movieForClip(&clip);
   if (movie == nullptr || !movie->stream_head.has_value()) {
     return;
   }
-  auto cached = stream_cache_.find(&frame);
-  if (cached == stream_cache_.end()) {
-    auto decoded = audio::decodeStreamBlock(*movie->stream_head, frame.stream_block->data);
-    if (!decoded.ok()) {
-      warn("SoundStreamBlock: " + decoded.error);
-      stream_cache_[&frame] = nullptr;
-      return;
-    }
-    cached = stream_cache_
-                 .emplace(&frame, std::make_shared<audio::Sound>(std::move(decoded.sound)))
-                 .first;
+  const auto current = static_cast<int>(frame_number);
+  // A jump or loop leaves the decoder's reservoir pointing at audio that will
+  // not be played, so it restarts from the playhead.
+  if (stream_decoder_ == nullptr || stream_decoder_head_ != &*movie->stream_head ||
+      current < next_stream_frame_ - 1 || current > next_stream_frame_ + 1) {
+    stream_decoder_ = std::make_unique<audio::StreamDecoder>(*movie->stream_head);
+    stream_decoder_head_ = &*movie->stream_head;
+    next_stream_frame_ = current;
   }
-  if (cached->second != nullptr) {
-    if (std::getenv("REFLASH_TRACE_SOUND") != nullptr) {
-      std::fprintf(stderr, "[stream] queue frames=%zu rate=%u stereo=%d fmt=%d\n",
-                   cached->second->frames(), movie->stream_head->sample_rate,
-                   movie->stream_head->is_stereo ? 1 : 0,
-                   static_cast<int>(movie->stream_head->format));
+  // Feed one frame ahead: an encoder's blocks swing around the frame duration
+  // (3456 or 4608 samples where 3675 play), and without the lead the device
+  // runs dry between frames.
+  while (next_stream_frame_ <= current + 1) {
+    const auto ahead = static_cast<std::uint16_t>(next_stream_frame_);
+    ++next_stream_frame_;
+    const swf::TimelineFrame* frame = clip.frameAt(ahead);
+    if (frame == nullptr || !frame->stream_block.has_value()) {
+      continue;
     }
-    mixer_->queueStream(cached->second);
+    audio::Sound sound;
+    if (!stream_decoder_->decode(frame->stream_block->data, sound)) {
+      warn("SoundStreamBlock: undecodable block");
+      continue;
+    }
+    if (!sound.empty()) {
+      mixer_->queueStream(std::make_shared<audio::Sound>(std::move(sound)));
+    }
   }
 }
 

@@ -404,6 +404,8 @@ class Runtime : public FrameScriptSink {
   const swf::DefineSound* resolveSound(DisplayObject* clip, Atom id) const;
   /// Starts the StartSound tags and stream block that belong to `frame`.
   void playFrameSounds(MovieClipObject& clip, const swf::TimelineFrame& frame);
+  /// Feeds stream audio up to one frame past the playhead.
+  void pumpStreamAudio(MovieClipObject& clip, std::uint16_t frame_number);
   void playButtonSound(ButtonObject& button, swf::ButtonSoundTrigger trigger);
 
   MovieDefinition* movie_{nullptr};
@@ -449,7 +451,11 @@ class Runtime : public FrameScriptSink {
   /// Timeline handed to createEmptyMovieClip instances.
   std::vector<swf::TimelineFrame> empty_frames_;
   /// Decoded SoundStreamBlocks, keyed by the frame that carries them.
-  std::unordered_map<const swf::TimelineFrame*, audio::AudioMixer::SoundPtr> stream_cache_;
+  /// One decoder per stream: restarting it per block loses the MP3 reservoir.
+  std::unique_ptr<audio::StreamDecoder> stream_decoder_;
+  const swf::SoundStreamHead* stream_decoder_head_{nullptr};
+  /// Next frame whose block the stream decoder still has to consume.
+  int next_stream_frame_{0};
   /// Clips that act as a movie root (loadMovie targets), so `_root` inside the
   /// loaded movie resolves to the clip instead of the main timeline.
   /// Clips hosting a movie loaded into them, mapped to whether that container
