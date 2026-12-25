@@ -337,7 +337,8 @@ class Runtime : public FrameScriptSink {
   bool flushSharedObject(std::string_view name);
 
   /// Writes every shared object this runtime handed out (host shutdown).
-  void flushSharedObjects();
+  /// Writes every shared object whose data changed; true if any file was written.
+  bool flushSharedObjects();
 
   /// Number of distinct shared objects created so far (diagnostics/tests).
   std::size_t sharedObjectCount() const noexcept { return shared_objects_.size(); }
@@ -463,6 +464,9 @@ class Runtime : public FrameScriptSink {
     std::string name;
     Atom object{Atom::undefined()};
     Atom data{Atom::undefined()};
+    /// Text last written to disk, so a periodic flush only touches the file
+    /// when the movie actually changed something.
+    std::string saved;
   };
 
   std::vector<SharedObjectEntry> shared_objects_;

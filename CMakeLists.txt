@@ -208,6 +208,9 @@ if(REFLASH_BUILD_PLAYER)
       -sEXIT_RUNTIME=0
       -sINVOKE_RUN=0
       -sFORCE_FILESYSTEM=1
+      # IDBFS backs the shared-object directory so a movie's save survives a
+      # reload; it is a library, not a -s flag.
+      -lidbfs.js
       -sSTACK_SIZE=8388608
       -sEXPORTED_FUNCTIONS=_main
       -sEXPORTED_RUNTIME_METHODS=FS,callMain

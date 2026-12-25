@@ -129,6 +129,12 @@ class SdlHost {
   std::chrono::steady_clock::time_point last_frame_{};
   BackendSW backend_;
   std::size_t frames_advanced_{0};
+  /// Ticks since the last shared-object flush (see tick()).
+  int shared_object_ticks_{0};
+  /// Set once the browser's shared-object store has finished loading.
+  bool shared_objects_ready_{false};
+  /// The movie's first frame waits for that load in the browser build.
+  bool pending_start_{false};
 
   audio::AudioMixer mixer_;
   /// SDL_AudioDeviceID (Uint32); kept opaque so SDL stays out of this header.

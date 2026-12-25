@@ -15,12 +15,72 @@
 #include <thread>
 
 #include "avm/avm1/clip.h"
+#include "avm/avm1/shared_object.h"
 #include "render/displaylist.h"
 #include "swf/reader.h"
 
 namespace reflash::host {
 
 namespace {
+
+#ifdef __EMSCRIPTEN__
+/// Puts the shared-object directory on IndexedDB.
+///
+/// The browser build has no filesystem that outlives the page: without this the
+/// movie starts from a blank slate on every reload, so a stage the player
+/// cleared is offered again. IndexedDB is asynchronous, so the load runs after
+/// the mount and a movie that asks for its save in the first frame may miss it;
+/// the periodic flush below writes it back once the game saves.
+void mountSharedObjectStore() {
+  const std::string root = avm1::sharedObjectRoot().string();
+  EM_ASM({
+    try {
+      const root = UTF8ToString($0);
+      const parts = root.split('/').filter(Boolean);
+      let path = '';
+      for (const part of parts) {
+        path += '/' + part;
+        try { FS.mkdir(path); } catch (error) { /* already there */ }
+      }
+      FS.mount(IDBFS, {}, root);
+      FS.syncfs(true, function (error) {
+        if (error && typeof console !== 'undefined') {
+          console.warn('reflash: shared object load failed', error);
+        }
+        Module.__reflashSharedObjectsReady = true;
+      });
+    } catch (error) {
+      if (typeof console !== 'undefined') {
+        console.warn('reflash: shared object store unavailable', error);
+      }
+      Module.__reflashSharedObjectsReady = true;
+    }
+  }, root.c_str());
+}
+
+/// True once the IndexedDB load has finished.
+///
+/// A movie reads its save in its first frame, long before the asynchronous
+/// mount returns, so the frame clock waits for it instead of booting the movie
+/// against an empty filesystem.
+bool sharedObjectStoreReady() {
+  return EM_ASM_INT({
+    return (typeof Module !== 'undefined' && Module.__reflashSharedObjectsReady) ? 1 : 0;
+  }) != 0;
+}
+
+void syncSharedObjectStore() {
+  EM_ASM({
+    try {
+      FS.syncfs(false, function (error) {
+        if (error && typeof console !== 'undefined') {
+          console.warn('reflash: shared object save failed', error);
+        }
+      });
+    } catch (error) { /* store unavailable */ }
+  });
+}
+#endif
 
 /// AVM1 key codes for the keys that are not plain ASCII.
 int avm1KeyCode(SDL_Keycode key) {
@@ -92,6 +152,11 @@ SdlHost::~SdlHost() {
 }
 
 bool SdlHost::open(std::string* error) {
+#ifdef __EMSCRIPTEN__
+  // Must happen before the movie's first frame reads its save.
+  mountSharedObjectStore();
+#endif
+
   const auto fail = [error](const std::string& message) {
     if (error != nullptr) {
       *error = message;
@@ -135,7 +200,9 @@ bool SdlHost::open(std::string* error) {
       std::fflush(stdout);
     });
   }
-  runtime_->startPlayback();
+  // The browser's save is loaded asynchronously; the first frame must not run
+  // before it lands, so startPlayback() waits for tick()'s readiness gate.
+  pending_start_ = true;
 
   if (!options_.video_driver.empty()) {
     SDL_SetHint(SDL_HINT_VIDEODRIVER, options_.video_driver.c_str());
@@ -462,6 +529,22 @@ bool SdlHost::dumpFrame() {
 }
 
 void SdlHost::tick() {
+#ifdef __EMSCRIPTEN__
+  // The movie reads its save in its first frame, before IndexedDB finishes
+  // loading; hold the clock until the store is in place.
+  if (!shared_objects_ready_) {
+    shared_objects_ready_ = sharedObjectStoreReady();
+    if (!shared_objects_ready_) {
+      return;
+    }
+  }
+#endif
+
+  if (pending_start_) {
+    pending_start_ = false;
+    runtime_->startPlayback();
+  }
+
   SDL_Event event;
   while (SDL_PollEvent(&event) != 0) {
     handleEvent(&event);
@@ -488,6 +571,17 @@ void SdlHost::tick() {
   step_once_ = false;
 
   present();
+
+  // A movie may only save when a stage is cleared, and the browser has no
+  // process exit to flush at, so the host writes changed shared objects itself.
+  if (++shared_object_ticks_ >= 30) {
+    shared_object_ticks_ = 0;
+    if (runtime_ != nullptr && runtime_->flushSharedObjects()) {
+#ifdef __EMSCRIPTEN__
+      syncSharedObjectStore();
+#endif
+    }
+  }
 
 #ifdef __EMSCRIPTEN__
   // web/index.html shows this counter so the page can tell a stalled timeline

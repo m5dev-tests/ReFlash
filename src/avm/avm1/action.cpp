@@ -529,8 +529,12 @@ std::string describeOperands(std::uint8_t opcode, std::span<const std::uint8_t> 
                 return out;
               }
               index = small;
-            } else if (!code.u16(reinterpret_cast<std::uint16_t&>(index))) {
-              return out;
+            } else {
+              std::uint16_t wide = 0;
+              if (!code.u16(wide)) {
+                return out;
+              }
+              index = wide;
             }
             append("const[" + std::to_string(index) + "]");
             break;

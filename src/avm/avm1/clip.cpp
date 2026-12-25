@@ -1819,26 +1819,39 @@ Atom Runtime::getLocalSharedObject(std::string_view name, std::string_view local
         return Atom::makeInt(0);
       }));
 
-  shared_objects_.push_back(SharedObjectEntry{key, object, data});
+  shared_objects_.push_back(SharedObjectEntry{key, object, data, {}});
   return object;
 }
 
 bool Runtime::flushSharedObject(std::string_view name) {
-  for (const auto& entry : shared_objects_) {
+  for (auto& entry : shared_objects_) {
     if (entry.name != name) {
       continue;
     }
+    entry.saved = serializeSharedObject(entry.data);
     return saveSharedObjectFile(sharedObjectHash(), entry.name, entry.data);
   }
   return false;
 }
 
-void Runtime::flushSharedObjects() {
-  for (const auto& entry : shared_objects_) {
-    if (!saveSharedObjectFile(sharedObjectHash(), entry.name, entry.data)) {
+bool Runtime::flushSharedObjects() {
+  bool wrote = false;
+  for (auto& entry : shared_objects_) {
+    // Movies write on their own schedule (a title screen may only flush when a
+    // stage is cleared), so the host flushes periodically; skip the write when
+    // nothing changed since the last one.
+    const std::string text = serializeSharedObject(entry.data);
+    if (text == entry.saved) {
+      continue;
+    }
+    if (saveSharedObjectFile(sharedObjectHash(), entry.name, entry.data)) {
+      entry.saved = text;
+      wrote = true;
+    } else {
       warn("cannot write shared object '" + entry.name + "'");
     }
   }
+  return wrote;
 }
 
 // --- clip methods ----------------------------------------------------------
