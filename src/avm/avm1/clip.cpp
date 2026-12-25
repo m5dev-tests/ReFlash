@@ -2307,6 +2307,9 @@ Atom Runtime::attachMovie(DisplayObject& parent, std::string_view export_name,
     return Atom::undefined();
   }
 
+  // A depth holds one clip: attaching over an occupant replaces it, as Flash
+  // does, so a re-attached transition sprite cannot linger on top of the new one.
+  (void)container->removeChildAtDepth(scriptDepth(depth));
   auto clip = std::make_unique<MovieClipObject>(character_id, *dictionary, *sprite);
   clip->setName(std::string{instance_name});
   clip->setDepth(scriptDepth(depth));
@@ -2346,6 +2349,8 @@ Atom Runtime::duplicateMovieClip(DisplayObject& source, std::string name, std::i
     warn("duplicateMovieClip: '" + source.name() + "' is not a movie clip");
     return Atom::undefined();
   }
+  auto& target_parent = *static_cast<DisplayObjectContainer*>(parent);
+  (void)target_parent.removeChildAtDepth(scriptDepth(depth));
   auto clip = std::make_unique<MovieClipObject>(source.characterId(), dictionary, *sprite);
   clip->setName(std::move(name));
   clip->setDepth(scriptDepth(depth));
@@ -2356,7 +2361,7 @@ Atom Runtime::duplicateMovieClip(DisplayObject& source, std::string name, std::i
   clip->setPlaceHook(stage_->placeHookRef());
   clip->markScriptCreated();
   clip->deferFirstFrame();
-  DisplayObject* raw = static_cast<DisplayObjectContainer*>(parent)->addChild(std::move(clip));
+  DisplayObject* raw = target_parent.addChild(std::move(clip));
   swf::PlaceObjectTag place;
   place.depth = static_cast<std::uint16_t>(raw->depth());
   place.character_id = source.characterId();
@@ -2402,6 +2407,7 @@ Atom Runtime::createEmptyMovieClip(DisplayObject& parent, std::string name, std:
   }
   const CharacterDictionary* dictionary =
       parent.dictionary() != nullptr ? parent.dictionary() : &movie_->characters;
+  (void)container->removeChildAtDepth(scriptDepth(depth));
   auto clip = std::make_unique<MovieClipObject>(*dictionary, &empty_frames_, 1, nullptr);
   clip->setName(std::move(name));
   clip->setDepth(scriptDepth(depth));

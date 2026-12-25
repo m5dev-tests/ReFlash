@@ -773,26 +773,45 @@ void MovieClipObject::seekTo(std::uint16_t frame, bool play_after) {
   seeking_ = false;
 }
 
-void MovieClipObject::dropDepthsNotPlacedBy(std::uint16_t target) {
+void MovieClipObject::dropDepthsNotHeldAt(std::uint16_t target) {
   if (frames_ == nullptr) {
     return;
   }
-  std::vector<std::int32_t> placed;
+  // Control tags are deltas, so the depths a frame holds are only known by
+  // replaying the timeline up to it.
+  std::vector<std::pair<std::int32_t, CharacterId>> held;
+  const auto find_held = [&held](std::int32_t depth) {
+    return std::find_if(held.begin(), held.end(),
+                        [depth](const auto& entry) { return entry.first == depth; });
+  };
   for (std::uint16_t f = 1; f <= target; ++f) {
     const auto* frame = frameAt(f);
     if (frame == nullptr) {
       break;
     }
     for (const auto& op : frame->ops) {
-      if (op.kind == swf::ControlOpKind::Place) {
-        placed.push_back(op.place.depth);
+      if (op.kind == swf::ControlOpKind::Place && op.place.has_character) {
+        const auto found = find_held(op.place.depth);
+        if (found == held.end()) {
+          held.emplace_back(op.place.depth, op.place.character_id);
+        } else {
+          found->second = op.place.character_id;
+        }
+      } else if (op.kind == swf::ControlOpKind::Remove) {
+        const auto found = find_held(op.remove.depth);
+        if (found != held.end()) {
+          held.erase(found);
+        }
       }
     }
   }
   std::vector<std::int32_t> doomed;
   for (const auto& child : children()) {
-    if (child != nullptr &&
-        std::find(placed.begin(), placed.end(), child->depth()) == placed.end()) {
+    if (child == nullptr) {
+      continue;
+    }
+    const auto found = find_held(child->depth());
+    if (found == held.end() || found->second != child->characterId()) {
       doomed.push_back(child->depth());
     }
   }
@@ -804,22 +823,20 @@ void MovieClipObject::dropDepthsNotPlacedBy(std::uint16_t target) {
 void MovieClipObject::replayTo(std::uint16_t target, bool play_after) {
   const std::uint16_t from = current_frame_;
   if (from == 0 || target < from) {
-    // Control tags are deltas from the previous frame, so the state at an
-    // earlier frame is only reachable by replaying from frame 1. Flash keeps
-    // the display list across a loop: a place record naming the same character
-    // at the same depth updates the existing instance, so its variables and
-    // handlers survive, and only depths the target timeline does not place are
-    // dropped.
-    dropDepthsNotPlacedBy(target);
+    // A goto re-enters the timeline at `target`, so the display list must match
+    // what the timeline holds there: depths whose placement ended before it are
+    // dropped (a clear-animation overlay cannot linger over the next scene) and
+    // a re-entered sprite is created fresh, running its frame 1 again. A place
+    // record naming the same character at the same depth keeps its instance, so
+    // a looping timeline still preserves variables and handlers.
+    dropDepthsNotHeldAt(target);
     current_frame_ = 0;
     actions_frame_ = 0;
     for (std::uint16_t f = 1; f < target; ++f) {
       enterFrameState(f);
     }
   } else {
-    // A forward goto moves the playhead like playback does: the control tags in
-    // between apply, so instances placed earlier (and movies loaded into them)
-    // survive. Flash does not run the frames it skips.
+    // Playing into the next frame only applies that frame's control tags.
     for (std::uint16_t f = static_cast<std::uint16_t>(from + 1); f < target; ++f) {
       enterFrameState(f);
     }

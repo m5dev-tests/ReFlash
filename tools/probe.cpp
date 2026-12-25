@@ -233,6 +233,11 @@ int main(int argc, char** argv) {
   if (!size_error) {
     runtime.setMovieBytes(static_cast<std::size_t>(movie_bytes));
   }
+  if (std::getenv("REFLASH_TRACE_LOG") != nullptr) {
+    runtime.setTraceSink([](std::string_view line) {
+      std::printf("trace: %.*s\n", static_cast<int>(line.size()), line.data());
+    });
+  }
   runtime.installHooks();
 
   int tick_count = 0;
@@ -275,6 +280,11 @@ int main(int argc, char** argv) {
                   clip->frameScriptHook() != nullptr ? 1 : 0,
                   clip->isPlaying() ? "play" : "stop",
                   clip->visible() ? "" : " hidden");
+      const auto ct = clip->colorTransform();
+      if (ct.mul_a != 1.0f || ct.add_a != 0.0f) {
+        std::printf("        alpha=%.3f+%.3f\n", static_cast<double>(ct.mul_a),
+                    static_cast<double>(ct.add_a));
+      }
       if (auto* container = dynamic_cast<reflash::DisplayObjectContainer*>(&node)) {
         for (const auto& child : container->children()) {
           dump(*child, indent + 1);
@@ -286,10 +296,12 @@ int main(int argc, char** argv) {
                          : node.isText()     ? "text"
                          : node.isBitmap()   ? "bitmap"
                                              : "other";
-      std::printf("%s id=%u d=%u (%s) xy=(%.1f,%.1f)\n", label.c_str(),
+      const auto ct = node.colorTransform();
+      std::printf("%s id=%u d=%u (%s) xy=(%.1f,%.1f)%s\n", label.c_str(),
                   static_cast<unsigned>(node.characterId()), node.depth(), kind,
                   static_cast<double>(node.transform().tx),
-                  static_cast<double>(node.transform().ty));
+                  static_cast<double>(node.transform().ty),
+                  (ct.mul_a != 1.0f || ct.add_a != 0.0f) ? " alpha!" : "");
     }
   };
 
@@ -371,6 +383,15 @@ int main(int argc, char** argv) {
         std::printf("warning: %s\n", warning.c_str());
       }
       std::printf("%zu warnings\n", runtime.warnings().size());
+    } else if (command.rfind("ppm=", 0) == 0) {
+      const std::string path = command.substr(4);
+      const Surface& surface = stage.surface();
+      if (surface.empty() || !surface.writePPM(path)) {
+        std::printf("ppm: cannot write %s\n", path.c_str());
+      } else {
+        std::printf("ppm: wrote %s (%dx%d)\n", path.c_str(), surface.width(),
+                    surface.height());
+      }
     } else if (command == "drawitems") {
       dumpDrawItems(stage, backend);
     } else if (command.rfind("glyphs:", 0) == 0) {

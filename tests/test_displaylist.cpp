@@ -818,6 +818,72 @@ void testLoopKeepsTimelineInstancesAndDropsAttachedOnes() {
   CHECK(clip->childCount() == 1);   // frame 2's block and the attached clip are gone
 }
 
+// 10. A backward goto must leave the display list holding exactly the depths
+//     the target frame's timeline places: a clip introduced later in the
+//     timeline cannot survive the jump back and sit over the new scene.
+void testBackwardSeekDropsDepthsPlacedLater() {
+  auto tags = reflash::test::tagDefineShapeRect(5, swf::Rect{0, 1000, 0, 1000}, toSwfColor(kWhite));
+  reflash::test::appendTags(
+      tags, reflash::test::tagDefineShapeRect(6, swf::Rect{0, 1000, 0, 1000}, toSwfColor(kWhite)));
+
+  std::vector<std::uint8_t> sprite_tags;
+  PlaceSpec first;
+  first.depth = 1;
+  first.character_id = 5;
+  reflash::test::appendTags(sprite_tags, reflash::test::tagPlaceObject2(first));
+  reflash::test::appendTags(sprite_tags, reflash::test::tagShowFrame());
+
+  PlaceSpec second;
+  second.depth = 2;
+  second.character_id = 6;
+  reflash::test::appendTags(sprite_tags, reflash::test::tagPlaceObject2(second));
+  reflash::test::appendTags(sprite_tags, reflash::test::tagShowFrame());
+
+  PlaceSpec third;
+  third.depth = 3;
+  third.character_id = 6;
+  reflash::test::appendTags(sprite_tags, reflash::test::tagPlaceObject2(third));
+  reflash::test::appendTags(sprite_tags, reflash::test::tagShowFrame());
+
+  reflash::test::appendTags(tags, reflash::test::tagDefineSprite(10, 3, sprite_tags));
+  PlaceSpec clip_place;
+  clip_place.depth = 1;
+  clip_place.character_id = 10;
+  reflash::test::appendTags(tags, reflash::test::tagPlaceObject2(clip_place));
+  for (int i = 0; i < 4; ++i) {
+    reflash::test::appendTags(tags, reflash::test::tagShowFrame());
+  }
+
+  const auto bytes = reflash::test::buildMovie(swf::Rect{0, 2000, 0, 2000}, 24.0f, 4, tags);
+  Loaded loaded;
+  if (!loadMovie(bytes, loaded)) {
+    return;
+  }
+  Stage stage(*loaded.movie);
+  auto* clip = static_cast<MovieClipObject*>(stage.root().childAt(0));
+  CHECK(clip != nullptr);
+  if (clip == nullptr) {
+    return;
+  }
+  stage.advanceFrame();
+  stage.advanceFrame();
+  CHECK(clip->currentFrame() == 3);
+  CHECK(clip->childCount() == 3);
+  DisplayObject* kept = clip->childAtDepth(1);
+  CHECK(kept != nullptr);
+
+  CHECK(clip->gotoAndStop(static_cast<std::uint16_t>(1)));
+  CHECK(clip->currentFrame() == 1);
+  CHECK(clip->childCount() == 1);
+  CHECK(clip->childAtDepth(1) == kept);
+  CHECK(clip->childAtDepth(2) == nullptr);
+  CHECK(clip->childAtDepth(3) == nullptr);
+
+  // Jumping forward again re-creates the depths the skipped frames place.
+  CHECK(clip->gotoAndStop(static_cast<std::uint16_t>(3)));
+  CHECK(clip->childCount() == 3);
+}
+
 // 9. A clip left with a NaN transform must not reach the rasteriser. stg_1's
 //    star reads a `dx` the movie never defines, so `_x` becomes NaN; Flash
 //    draws nothing for it, while a NaN matrix would otherwise be floored into
@@ -891,6 +957,7 @@ int main() {
   testSymbolClassScript();
   testLoopKeepsTimelineInstancesAndDropsAttachedOnes();
   testNonFiniteTransformIsSkipped();
+  testBackwardSeekDropsDepthsPlacedLater();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);

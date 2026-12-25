@@ -356,6 +356,233 @@ bool skipActions(Code& code, std::size_t count) {
 }
 
 /// One activation record: a bytecode block plus its operand stack window.
+
+// --- tracing ---------------------------------------------------------------
+
+/// `REFLASH_TRACE_ACTIONS=1` prints every dispatched opcode with its immediate
+/// operands. Decoding the game's scripts otherwise needs a separate disassembler,
+/// so the interpreter doubles as one.
+bool traceActionsEnabled() {
+  static const bool enabled = std::getenv("REFLASH_TRACE_ACTIONS") != nullptr;
+  return enabled;
+}
+
+std::string_view opcodeName(std::uint8_t opcode) {
+  switch (opcode) {
+    case kActionEnd: return "End";
+    case kNextFrame: return "NextFrame";
+    case kPrevFrame: return "PrevFrame";
+    case kPlay: return "Play";
+    case kStop: return "Stop";
+    case kAdd: return "Add";
+    case kSubtract: return "Subtract";
+    case kMultiply: return "Multiply";
+    case kDivide: return "Divide";
+    case kEquals: return "Equals";
+    case kLess: return "Less";
+    case kAnd: return "And";
+    case kOr: return "Or";
+    case kNot: return "Not";
+    case kPop: return "Pop";
+    case kToInteger: return "ToInteger";
+    case kGetVariable: return "GetVariable";
+    case kSetVariable: return "SetVariable";
+    case kSetTarget2: return "SetTarget2";
+    case kStringAdd: return "StringAdd";
+    case kGetProperty: return "GetProperty";
+    case kSetProperty: return "SetProperty";
+    case kCloneSprite: return "CloneSprite";
+    case kRemoveSprite: return "RemoveSprite";
+    case kTrace: return "Trace";
+    case kStartDrag: return "StartDrag";
+    case kEndDrag: return "EndDrag";
+    case kRandomNumber: return "RandomNumber";
+    case kGetTime: return "GetTime";
+    case kDelete: return "Delete";
+    case kDelete2: return "Delete2";
+    case kDefineLocal: return "DefineLocal";
+    case kCallFunction: return "CallFunction";
+    case kReturn: return "Return";
+    case kModulo: return "Modulo";
+    case kNewObject: return "NewObject";
+    case kInitArray: return "InitArray";
+    case kInitObject: return "InitObject";
+    case kTypeOf: return "TypeOf";
+    case kTargetPath: return "TargetPath";
+    case kEnumerate: return "Enumerate";
+    case kAdd2: return "Add2";
+    case kLess2: return "Less2";
+    case kEquals2: return "Equals2";
+    case kToNumber: return "ToNumber";
+    case kToString: return "ToString";
+    case kPushDuplicate: return "PushDuplicate";
+    case kStackSwap: return "StackSwap";
+    case kGetMember: return "GetMember";
+    case kSetMember: return "SetMember";
+    case kIncrement: return "Increment";
+    case kDecrement: return "Decrement";
+    case kCallMethod: return "CallMethod";
+    case kNewMethod: return "NewMethod";
+    case kInstanceOf: return "InstanceOf";
+    case kStrictEquals: return "StrictEquals";
+    case kGreater: return "Greater";
+    case kGotoFrame: return "GotoFrame";
+    case kGetURL: return "GetURL";
+    case kStoreRegister: return "StoreRegister";
+    case kConstantPool: return "ConstantPool";
+    case kSetTarget: return "SetTarget";
+    case kGoToLabel: return "GotoLabel";
+    case kDefineFunction2: return "DefineFunction2";
+    case kWith: return "With";
+    case kPush: return "Push";
+    case kJump: return "Jump";
+    case kGetURL2: return "GetURL2";
+    case kDefineFunction: return "DefineFunction";
+    case kIf: return "If";
+    case kCall: return "Call";
+    case kGotoFrame2: return "GotoFrame2";
+    default: return "?";
+  }
+}
+
+/// Renders the immediate operands of the opcode at `bytes` for the tracer.
+std::string describeOperands(std::uint8_t opcode, std::span<const std::uint8_t> bytes) {
+  Code code{bytes};
+  std::string out;
+  const auto append = [&out](std::string_view text) {
+    if (!out.empty()) {
+      out.push_back(' ');
+    }
+    for (const char ch : text) {
+      if (ch == '\n') {
+        out += "\\n";
+      } else if (ch == '\r') {
+        out += "\\r";
+      } else if (ch == '\t') {
+        out += "\\t";
+      } else {
+        out.push_back(ch);
+      }
+    }
+  };
+  switch (opcode) {
+    case kPush: {
+      std::uint8_t type = 0;
+      while (code.u8(type)) {
+        switch (type) {
+          case 0: {
+            std::string text;
+            if (!code.cstring(text)) {
+              return out;
+            }
+            append("\"" + text + "\"");
+            break;
+          }
+          case 1: {  // float
+            float value = 0.0f;
+            if (!code.f32(value)) {
+              return out;
+            }
+            append(std::to_string(static_cast<double>(value)));
+            break;
+          }
+          case 2: append("null"); break;
+          case 3: append("undefined"); break;
+          case 4: {
+            std::uint8_t reg = 0;
+            if (!code.u8(reg)) {
+              return out;
+            }
+            append("r" + std::to_string(reg));
+            break;
+          }
+          case 5: {
+            std::uint8_t flag = 0;
+            if (!code.u8(flag)) {
+              return out;
+            }
+            append(flag != 0 ? "true" : "false");
+            break;
+          }
+          case 6: {
+            double value = 0.0;
+            if (!code.f64(value)) {
+              return out;
+            }
+            append(std::to_string(value));
+            break;
+          }
+          case 7: {
+            std::uint32_t value = 0;
+            if (!code.u32(value)) {
+              return out;
+            }
+            append(std::to_string(static_cast<std::int32_t>(value)));
+            break;
+          }
+          case 8:
+          case 9: {
+            std::uint32_t index = 0;
+            if (type == 8) {
+              std::uint8_t small = 0;
+              if (!code.u8(small)) {
+                return out;
+              }
+              index = small;
+            } else if (!code.u16(reinterpret_cast<std::uint16_t&>(index))) {
+              return out;
+            }
+            append("const[" + std::to_string(index) + "]");
+            break;
+          }
+          default: return out;
+        }
+      }
+      break;
+    }
+    case kGoToLabel:
+    case kGetURL: {
+      std::string text;
+      (void)code.cstring(text);
+      append("\"" + text + "\"");
+      break;
+    }
+    case kGotoFrame:
+    case kJump:
+    case kSetTarget: {
+      std::uint16_t value = 0;
+      if (code.u16(value)) {
+        append(std::to_string(value));
+      }
+      break;
+    }
+    case kConstantPool: {
+      std::uint16_t count = 0;
+      if (!code.u16(count)) {
+        return out;
+      }
+      for (std::uint16_t i = 0; i < count; ++i) {
+        std::string text;
+        if (!code.cstring(text)) {
+          break;
+        }
+        append("[" + std::to_string(i) + "]=\"" + text + "\"");
+      }
+      break;
+    }
+    case kDefineFunction:
+    case kDefineFunction2: {
+      std::string name;
+      (void)code.cstring(name);
+      append("\"" + name + "\"");
+      break;
+    }
+    default:
+      break;
+  }
+  return out;
+}
+
 struct Frame {
   std::span<const std::uint8_t> code;
   std::size_t ip{0};
@@ -731,6 +958,14 @@ Result Machine::runLoop(std::size_t stop_depth) {
     if (!code.u8(opcode)) {
       return fail("truncated action block");
     }
+    const auto traceAction = [opcode](std::span<const std::uint8_t> payload) {
+      if (!traceActionsEnabled()) {
+        return;
+      }
+      const auto operands = describeOperands(opcode, payload);
+      std::fprintf(stderr, "[avm1] %-16s %s\n", std::string{opcodeName(opcode)}.c_str(),
+                   operands.c_str());
+    };
 
     const auto scopeSpan = [&current] {
       return std::span<const Atom>{current.scope};
@@ -738,6 +973,7 @@ Result Machine::runLoop(std::size_t stop_depth) {
 
     if (opcode < 0x80) {
       current.ip += code.position();
+      traceAction({});
       switch (opcode) {
         case kActionEnd: {
           frames_.pop_back();
@@ -1482,6 +1718,7 @@ Result Machine::runLoop(std::size_t stop_depth) {
       return fail("action overruns the block");
     }
     current.ip += code.position();
+    traceAction(payload);
 
     switch (opcode) {
       case kPush: {

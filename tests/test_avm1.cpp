@@ -1390,6 +1390,35 @@ void testDuplicateMovieClipCopiesVariablesAndDepth() {
   CHECK(runtime.getVariable("born", {}, copy).toNumber() == 1.0);
 }
 
+void testAttachMovieReplacesDepthOccupant() {
+  // A depth holds one clip. Attaching over an occupant replaces it, so a
+  // transition sprite re-attached on a second visit cannot stack on the old one.
+  auto tags = tagDefineSprite(7, 1, tagShowFrame());
+  appendTags(tags, tagExportAssets({{7, "sym"}}));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 100, 100}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  auto& root = fixture.stage->root();
+  root.rebuild();
+  runtime.runFrameActions(root, fixture.movie->frames[0]);
+
+  const auto first = runtime.attachMovie(root, "sym", "first", 3);
+  CHECK(root.childCount() == 1);
+  const auto second = runtime.attachMovie(root, "sym", "second", 3);
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(root.childCount() == 1);
+  CHECK(root.childAtDepth(3) == runtime.resolveClip(second));
+  CHECK(runtime.resolveClip(first) == nullptr || runtime.resolveClip(first) != runtime.resolveClip(second));
+  CHECK(runtime.getNextHighestDepth(root) == 4);
+}
+
 void testStartDragFollowsMouseAndStops() {
   // startDrag(lock, l, t, r, b) moves the clip with the cursor each tick and
   // clamps it to the given parent-space rectangle; stopDrag releases it.
@@ -1474,6 +1503,7 @@ int main() {
   testScriptCreatedClipCanBeRemovedAtRootDepth();
   testSwapDepthsWidensBeyond16Bits();
   testDuplicateMovieClipCopiesVariablesAndDepth();
+  testAttachMovieReplacesDepthOccupant();
   testStartDragFollowsMouseAndStops();
   testSetVariablePutsValueOnTop();
   testRuntimeTargetResolution();

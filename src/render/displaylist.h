@@ -554,7 +554,7 @@ class MovieClipObject final : public DisplayObjectContainer {
   /// 1..target. A loop or backwards goto keeps everything the target timeline
   /// still places, so timeline instances (and their variables) survive it while
   /// attached clips at depths the timeline never owns disappear.
-  void dropDepthsNotPlacedBy(std::uint16_t target);
+  void dropDepthsNotHeldAt(std::uint16_t target);
 
   /// Holds frame 1 back until the clip's first advance. Script-created clips
   /// (attachMovie, duplicateMovieClip) use this so the creating script can seed
