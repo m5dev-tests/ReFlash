@@ -1194,6 +1194,175 @@ void testByteSizeGettersReportBytes() {
 
 }  // namespace
 
+
+void testVisibleMemberAssignmentReachesDisplayFlag() {
+  // `this.inner._visible = false` has to reach the display flag: hoshi1's
+  // stage-select tiles hide their "found" markers with the member form rather
+  // than SetProperty, so a script-property-only path leaves them all visible.
+  std::vector<std::uint8_t> actions;
+  appendTags(actions, actionPushStrings({"this"}));
+  appendTags(actions, actionSimple(0x1C));  // GetVariable
+  appendTags(actions, actionPushStrings({"inner"}));
+  appendTags(actions, actionSimple(0x4E));  // GetMember
+  appendTags(actions, actionPushStrings({"_visible"}));
+  appendTags(actions, actionPushInts({0}));
+  appendTags(actions, actionSimple(0x4F));  // SetMember
+
+  auto sprite_tags = tagPlaceObject2(PlaceSpec{});
+  appendTags(sprite_tags, tagShowFrame());
+  auto tags = tagDefineSprite(10, 1, sprite_tags);
+
+  PlaceSpec place{};
+  place.depth = 3;
+  place.character_id = 10;
+  place.name = std::string{"inner"};
+  appendTags(tags, tagPlaceObject2(place));
+  appendTags(tags, tagDoAction(actions));
+  appendTags(tags, tagShowFrame());
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.runFrameActions(fixture.stage->root(), fixture.movie->frames[0]);
+  checkNoWarnings(runtime, __LINE__);
+  reflash::DisplayObject* inner = fixture.stage->root().childAtDepth(3);
+  CHECK(inner != nullptr);
+  if (inner != nullptr) {
+    CHECK(inner->name() == "inner");
+    CHECK(!inner->visible());
+  }
+}
+
+
+namespace {
+/// Records how many children the clip has when its frame actions are dispatched.
+class CountingFrameSink final : public reflash::FrameScriptSink {
+ public:
+  void onFrameActions(reflash::MovieClipObject& clip, const swf::TimelineFrame&) override {
+    ++calls;
+    children_at_call = clip.children().size();
+  }
+  void onEnterFrameTick(reflash::MovieClipObject&) override {}
+  int calls{0};
+  std::size_t children_at_call{0};
+};
+}  // namespace
+
+void testFrameActionsWaitForFramePlacements() {
+  // hoshi1's stage-select tiles write their DoAction *before* the Place tags of
+  // the same frame. Flash builds the frame's display list first and runs the
+  // actions afterwards; dispatching while the frame is still empty silently
+  // drops the tile's whole setup (`this.mc_spv.gotoAndStop(...)`, `_visible`).
+  auto tags = tagDefineShapeRect(3, swf::Rect{0, 200, 0, 200}, swf::Rgba{0, 0, 255, 255});
+  PlaceSpec marker{};
+  marker.depth = 1;
+  marker.character_id = 3;
+  marker.name = std::string{"marker"};
+  auto sprite_tags = tagPlaceObject2(marker);
+  appendTags(sprite_tags, tagDoAction(actionSimple(0x07)));  // stop
+  appendTags(sprite_tags, tagShowFrame());
+  appendTags(tags, tagDefineSprite(22, 1, sprite_tags));
+  PlaceSpec holder{};
+  holder.depth = 1;
+  holder.character_id = 22;
+  appendTags(tags, tagPlaceObject2(holder));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  const auto* sprite = fixture.movie->characters.findSprite(22);
+  CHECK(sprite != nullptr);
+  if (sprite == nullptr) {
+    return;
+  }
+  reflash::MovieClipObject clip{22, fixture.movie->characters, *sprite};
+  CountingFrameSink sink;
+  clip.setFrameScriptHook(&sink);
+  // The placement hook may ask for the actions before the frame is built.
+  clip.dispatchFrameActions();
+  CHECK(sink.calls == 0);
+  clip.enterFrame(1);
+  CHECK(sink.calls == 1);
+  CHECK(sink.children_at_call == 1);
+  CHECK(sink.children_at_call == clip.children().size());
+}
+
+void testClipActionConstructRunsBeforeFrameActions() {
+  // The per-instance clip actions define the variables the instance's own
+  // frame 1 reads (hoshi1 sets `stgnum` from onClipEvent(construct)).
+  auto frame_actions = actionPushStrings({"stgnum"});
+  appendTags(frame_actions, actionSimple(0x1C));  // GetVariable
+  appendTags(frame_actions, actionSimple(0x26));  // Trace
+  auto sprite_tags = tagDoAction(frame_actions);
+  appendTags(sprite_tags, tagShowFrame());
+
+  auto tags = tagDefineSprite(21, 1, sprite_tags);
+  PlaceSpec place{};
+  place.depth = 1;
+  place.character_id = 21;
+  std::vector<std::uint8_t> handler = actionPushStrings({"stgnum"});
+  appendTags(handler, actionPushInts({4}));
+  appendTags(handler, actionSimple(0x1D));  // SetVariable
+  place.clip_actions = clipActionBlock({{swf::ClipEventConstruct, handler}});
+  appendTags(tags, tagPlaceObject2(place));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.startPlayback();
+  fixture.stage->advanceFrame();
+  checkNoWarnings(runtime, __LINE__);
+  CHECK(!runtime.traceLog().empty());
+  if (!runtime.traceLog().empty()) {
+    CHECK(runtime.traceLog()[0] == "4");
+  }
+}
+
+void testClipActionKeyPressCarriesKeyInActionData() {
+  // SWF 6+ key-press records put the key code in the first byte of the action
+  // data and count it in the record length; a separate field desyncs the tag.
+  auto place = PlaceSpec{};
+  place.depth = 1;
+  place.character_id = 2;
+  place.clip_actions =
+      clipActionBlock({{swf::ClipEventKeyPress, actionSimple(0x07), 65}});
+  auto tags = tagDefineShapeRect(2, swf::Rect{0, 2000, 0, 2000}, swf::Rgba{0, 0, 255, 255});
+  appendTags(tags, tagPlaceObject2(place));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 400, 400}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  const auto& frames = fixture.movie->frames;
+  CHECK(!frames.empty());
+  if (frames.empty() || frames[0].ops.empty()) {
+    return;
+  }
+  const auto& parsed = frames[0].ops.front().place;
+  CHECK(parsed.clip_actions.size() == 1);
+  if (parsed.clip_actions.size() != 1) {
+    return;
+  }
+  CHECK(parsed.clip_actions[0].events == swf::ClipEventKeyPress);
+  CHECK(parsed.clip_actions[0].key_code == 65);
+  CHECK(parsed.clip_actions[0].actions == actionSimple(0x07));
+}
+
 void testMathGlobal() {
   // x = Math.floor(2.7); y = Math.atan2(1, 1) * 180 / Math.PI
   std::vector<std::uint8_t> actions;
@@ -1512,6 +1681,10 @@ int main() {
   testGetPropertyResolvesTargetPaths();
   testScriptGotoAndPlayFromCurrentFrame();
   testGotoForwardSkipsIntermediateFrameActions();
+  testVisibleMemberAssignmentReachesDisplayFlag();
+  testFrameActionsWaitForFramePlacements();
+  testClipActionConstructRunsBeforeFrameActions();
+  testClipActionKeyPressCarriesKeyInActionData();
   testMathGlobal();
   testSwappedDoubleConstant();
 

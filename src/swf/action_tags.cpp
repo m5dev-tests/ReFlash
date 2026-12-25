@@ -190,6 +190,11 @@ std::optional<std::vector<ClipActionRecord>> parseClipActions(
     return std::nullopt;
   }
   for (;;) {
+    if (reader.remaining() < (wide_flags ? 4u : 2u)) {
+      // Some files end the list with a truncated flag word instead of a full
+      // zero record; treat that as the end rather than as a broken tag.
+      break;
+    }
     const auto event_flags = read_flags();
     if (!event_flags) {
       fail(diagnostic, "CLIPACTIONS: truncated record flags", reader.position());
@@ -200,23 +205,25 @@ std::optional<std::vector<ClipActionRecord>> parseClipActions(
     }
     ClipActionRecord record;
     record.events = *event_flags;
-    if ((*event_flags & ClipEventKeyPress) != 0) {
-      const auto key = reader.u16();
-      if (!key) {
-        fail(diagnostic, "CLIPACTIONS: truncated record key", reader.position());
-        return std::nullopt;
-      }
-      record.key_code = *key;
-    }
     const auto length = reader.u32();
     if (!length) {
       fail(diagnostic, "CLIPACTIONS: truncated action length", reader.position());
       return std::nullopt;
     }
-    const auto actions = reader.subspan(*length);
+    auto actions = reader.subspan(*length);
     if (!actions) {
       fail(diagnostic, "CLIPACTIONS: action block overruns the tag", reader.position());
       return std::nullopt;
+    }
+    // A key-press record stores its key code as the first byte of the action
+    // data, and the record length counts that byte.
+    if ((record.events & ClipEventKeyPress) != 0) {
+      if (actions->empty()) {
+        fail(diagnostic, "CLIPACTIONS: key-press record without a key code", reader.position());
+        return std::nullopt;
+      }
+      record.key_code = actions->front();
+      actions = actions->subspan(1);
     }
     record.actions = decodeActionBlock(*actions);
     records.push_back(std::move(record));

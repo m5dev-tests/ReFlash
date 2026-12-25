@@ -978,15 +978,21 @@ inline std::vector<std::uint8_t> tagDefineButton2(const ButtonSpec& spec) {
 /// A CLIPACTIONRECORD block (ClipActionEndFlag included) for PlaceObject2.
 /// SWF 6+ widened the flags to UI32 behind a reserved UI16; SWF 5 stores them
 /// as UI16 with no reserved word.
-inline std::vector<std::uint8_t> clipActionBlock(
-    const std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>>& records,
-    std::uint8_t version = 10) {
+struct ClipActionSpec {
+  std::uint32_t events{0};
+  std::vector<std::uint8_t> actions;
+  /// Emitted as the first byte of the action data for keyPress records.
+  std::uint8_t key_code{0};
+};
+
+inline std::vector<std::uint8_t> clipActionBlock(const std::vector<ClipActionSpec>& records,
+                                                 std::uint8_t version = 10) {
   const bool wide = version >= 6;
   const std::size_t flag_bytes = wide ? 4 : 2;
   std::vector<std::uint8_t> out;
   std::uint32_t all_events = 0;
-  for (const auto& [events, actions] : records) {
-    all_events |= events;
+  for (const auto& record : records) {
+    all_events |= record.events;
   }
   const auto push_flags = [&](std::uint32_t flags) {
     for (std::size_t i = 0; i < flag_bytes; ++i) {
@@ -998,18 +1004,20 @@ inline std::vector<std::uint8_t> clipActionBlock(
     out.push_back(0);
   }
   push_flags(all_events);
-  if ((all_events & swf::ClipEventKeyPress) != 0) {  // keyPress carries a key code
-    out.push_back(0);
-    out.push_back(0);
-  }
-  for (const auto& [events, actions] : records) {
-    push_flags(events);
-    const auto size = static_cast<std::uint32_t>(actions.size());
+  for (const auto& record : records) {
+    push_flags(record.events);
+    // The key code lives inside the action data, and the record length counts
+    // it; SWF 5 instead used a separate UI8 before the data.
+    std::vector<std::uint8_t> data = record.actions;
+    if (wide && (record.events & swf::ClipEventKeyPress) != 0) {
+      data.insert(data.begin(), record.key_code);
+    }
+    const auto size = static_cast<std::uint32_t>(data.size());
     out.push_back(static_cast<std::uint8_t>(size & 0xFFu));
     out.push_back(static_cast<std::uint8_t>((size >> 8) & 0xFFu));
     out.push_back(static_cast<std::uint8_t>((size >> 16) & 0xFFu));
     out.push_back(static_cast<std::uint8_t>((size >> 24) & 0xFFu));
-    out.insert(out.end(), actions.begin(), actions.end());
+    out.insert(out.end(), data.begin(), data.end());
   }
   push_flags(0);
   return out;

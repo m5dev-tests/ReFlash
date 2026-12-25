@@ -6,7 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <utility>
 
 #include "render/sw/backend_sw.h"
@@ -274,9 +274,17 @@ const swf::DecodedBitmap* CharacterDictionary::findBitmapInfo(CharacterId id) co
 
 namespace {
 
-std::unordered_set<const DisplayObject*>& liveObjects() {
-  static std::unordered_set<const DisplayObject*> live;
+/// Live objects by address, each with the serial its instance was given. The
+/// serial is what tells a walked object apart from a later allocation that
+/// happens to land on the same address.
+std::unordered_map<const DisplayObject*, std::uint64_t>& liveObjects() {
+  static std::unordered_map<const DisplayObject*, std::uint64_t> live;
   return live;
+}
+
+std::uint64_t nextSerial() {
+  static std::uint64_t next = 0;
+  return ++next;
 }
 
 }  // namespace
@@ -285,8 +293,17 @@ bool isDisplayObjectAlive(const DisplayObject* object) {
   return object != nullptr && liveObjects().count(object) != 0;
 }
 
+bool isDisplayObjectAlive(const DisplayObject* object, std::uint64_t serial) {
+  if (object == nullptr || serial == 0) {
+    return false;
+  }
+  const auto found = liveObjects().find(object);
+  return found != liveObjects().end() && found->second == serial;
+}
+
 DisplayObject::DisplayObject(CharacterId character_id) : character_id_(character_id) {
-  liveObjects().insert(this);
+  serial_ = nextSerial();
+  liveObjects().insert_or_assign(this, serial_);
 }
 
 DisplayObject::~DisplayObject() {
@@ -393,32 +410,36 @@ void DisplayObjectContainer::removeAllChildren() {
   children_.clear();
 }
 
-void DisplayObjectContainer::clearFreshFlags() {
+void DisplayObjectContainer::clearFreshFlags(std::uint64_t serial) {
+  if (!isDisplayObjectAlive(this, serial)) {
+    return;
+  }
   for (const auto& child : children_) {
     child->clearFresh();
     if (child->isContainer()) {
-      static_cast<DisplayObjectContainer&>(*child).clearFreshFlags();
+      static_cast<DisplayObjectContainer&>(*child).clearFreshFlags(child->serial());
     }
   }
 }
 
-void DisplayObjectContainer::advanceChildren() {
-  if (!isDisplayObjectAlive(this)) {
+void DisplayObjectContainer::advanceChildren(std::uint64_t serial) {
+  if (!isDisplayObjectAlive(this, serial)) {
     return;
   }
   // A child's script can rebuild the display list or destroy this container
   // (gotoAndPlay, removeMovieClip), so hold the children in a snapshot and
-  // re-validate every pointer before touching it.
-  const std::vector<DisplayObject*> snapshot = [this] {
-    std::vector<DisplayObject*> pointers;
+  // re-validate every entry before touching it. The serials keep a child that
+  // was destroyed and whose address was reused out of the walk.
+  const std::vector<std::pair<DisplayObject*, std::uint64_t>> snapshot = [this] {
+    std::vector<std::pair<DisplayObject*, std::uint64_t>> pointers;
     pointers.reserve(children_.size());
     for (const auto& child : children_) {
-      pointers.push_back(child.get());
+      pointers.emplace_back(child.get(), child->serial());
     }
     return pointers;
   }();
-  for (DisplayObject* child : snapshot) {
-    if (!isDisplayObjectAlive(this) || !isDisplayObjectAlive(child)) {
+  for (const auto& [child, child_serial] : snapshot) {
+    if (!isDisplayObjectAlive(this, serial) || !isDisplayObjectAlive(child, child_serial)) {
       return;
     }
     if (child->parent() != this || !child->isContainer()) {
@@ -585,8 +606,9 @@ void MovieClipObject::prevFrame() {
 }
 
 void MovieClipObject::enterFrame(std::uint16_t frame) {
+  const std::uint64_t instance = serial();
   enterFrameState(frame);
-  if (!isDisplayObjectAlive(this)) {
+  if (!isDisplayObjectAlive(this, instance)) {
     return;
   }
   // Frame scripts run after the frame's display list changes are applied.
@@ -604,11 +626,12 @@ void MovieClipObject::enterFrameState(std::uint16_t frame) {
   if (index < frames_->size()) {
     applyOps((*frames_)[index]);
   }
+  applied_frame_ = current_frame_;
 }
 
 void MovieClipObject::dispatchFrameActions() {
   if (frames_ == nullptr || frame_script_ == nullptr || current_frame_ == 0 ||
-      first_frame_pending_) {
+      first_frame_pending_ || applied_frame_ != current_frame_) {
     return;
   }
   const auto index = static_cast<std::size_t>(current_frame_ - 1);
@@ -662,6 +685,7 @@ void MovieClipObject::step(int delta) {
 }
 
 void MovieClipObject::advanceFrame() {
+  const std::uint64_t instance = serial();
   if (first_frame_pending_) {
     // The deferred frame 1 runs now, after the creating script finished.
     enterFrame(1);
@@ -690,18 +714,18 @@ void MovieClipObject::advanceFrame() {
       } else {
         enterFrame(next);
       }
-      if (!isDisplayObjectAlive(this)) {
+      if (!isDisplayObjectAlive(this, instance)) {
         return;
       }
     }
   }
   if (frame_script_ != nullptr) {
     frame_script_->onEnterFrameTick(*this);
-    if (!isDisplayObjectAlive(this)) {
+    if (!isDisplayObjectAlive(this, instance)) {
       return;
     }
   }
-  advanceChildren();
+  advanceChildren(instance);
 }
 
 void MovieClipObject::rebuild() {
@@ -711,10 +735,11 @@ void MovieClipObject::rebuild() {
   }
   const std::uint16_t frame = current_frame_ == 0 ? std::uint16_t{1} : current_frame_;
   const bool play = playing_;
+  const std::uint64_t instance = serial();
   resetTimeline();
   playing_ = play;
   enterFrame(frame);
-  clearFreshFlags();
+  clearFreshFlags(instance);
 }
 
 void MovieClipObject::adoptTimeline(const CharacterDictionary& dictionary,
@@ -729,13 +754,15 @@ void MovieClipObject::adoptTimeline(const CharacterDictionary& dictionary,
   labels_ = labels;
   current_frame_ = 0;
   actions_frame_ = 0;
+  applied_frame_ = 0;
   loaded_frames_ = 1;
   playing_ = true;
   setDictionary(&dictionary);
   // Entering frame 1 applies its display list and runs its scripts, which is
   // what "the loaded movie is initialised" means to onLoadInit listeners.
+  const std::uint64_t instance = serial();
   enterFrame(1);
-  clearFreshFlags();
+  clearFreshFlags(instance);
 }
 
 void MovieClipObject::unloadTimeline() {
@@ -745,6 +772,7 @@ void MovieClipObject::unloadTimeline() {
   total_frames_ = 1;
   labels_ = nullptr;
   current_frame_ = 1;
+  applied_frame_ = 0;
   loaded_frames_ = 1;
   playing_ = false;
 }
@@ -821,6 +849,7 @@ void MovieClipObject::dropDepthsNotHeldAt(std::uint16_t target) {
 }
 
 void MovieClipObject::replayTo(std::uint16_t target, bool play_after) {
+  const std::uint64_t instance = serial();
   const std::uint16_t from = current_frame_;
   if (from == 0 || target < from) {
     // A goto re-enters the timeline at `target`, so the display list must match
@@ -834,30 +863,43 @@ void MovieClipObject::replayTo(std::uint16_t target, bool play_after) {
     actions_frame_ = 0;
     for (std::uint16_t f = 1; f < target; ++f) {
       enterFrameState(f);
+      if (!isDisplayObjectAlive(this, instance)) {
+        return;
+      }
     }
   } else {
     // Playing into the next frame only applies that frame's control tags.
     for (std::uint16_t f = static_cast<std::uint16_t>(from + 1); f < target; ++f) {
       enterFrameState(f);
+      if (!isDisplayObjectAlive(this, instance)) {
+        return;
+      }
     }
   }
   playing_ = true;
   enterFrame(target);
-  if (isDisplayObjectAlive(this) && playing_) {
+  if (isDisplayObjectAlive(this, instance) && playing_) {
     playing_ = play_after;
   }
   // Objects created while seeking are on screen already; the next tick moves them.
-  clearFreshFlags();
+  clearFreshFlags(instance);
 }
 
 void MovieClipObject::resetTimeline() {
   removeAllChildren();
   current_frame_ = 0;
   actions_frame_ = 0;
+  applied_frame_ = 0;
 }
 
 void MovieClipObject::applyOps(const swf::TimelineFrame& ops) {
+  // A placement's onClipEvent(load) can remove the clip it was placed in, so
+  // every later op has to re-check that this instance still exists.
+  const std::uint64_t instance = serial();
   for (const auto& op : ops.ops) {
+    if (!isDisplayObjectAlive(this, instance)) {
+      return;
+    }
     switch (op.kind) {
       case swf::ControlOpKind::Remove:
         applyRemove(op.remove);
@@ -988,7 +1030,7 @@ void ButtonObject::rebuildForState() {
     }
     addChild(std::move(child));
   }
-  clearFreshFlags();
+  clearFreshFlags(serial());
 }
 
 void ButtonObject::setState(State state) {
@@ -1611,7 +1653,7 @@ Stage::Stage(const MovieDefinition& movie)
   root_.setDetachHook(&detach_hook_);
   root_.enterFrame(1);
   // Frame 1 is the initial state, not a tick: children start advancing at once.
-  root_.clearFreshFlags();
+  root_.clearFreshFlags(root_.serial());
 }
 
 void Stage::setScale(float scale) {

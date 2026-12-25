@@ -123,6 +123,14 @@ class DisplayObject;
 /// engine is still walking them, so post-script code checks before dereferencing.
 bool isDisplayObjectAlive(const DisplayObject* object);
 
+/// Aliveness of the specific instance that reported `serial`.
+///
+/// Addresses are recycled: a frame script can destroy the clip being walked and
+/// the allocator can hand the same address to an unrelated object before the walk
+/// resumes, so a plain address test would accept the impostor and dispatch the
+/// rest of the walk into a different type.
+bool isDisplayObjectAlive(const DisplayObject* object, std::uint64_t serial);
+
 class DisplayObject {
  public:
   explicit DisplayObject(CharacterId character_id = 0);
@@ -132,6 +140,10 @@ class DisplayObject {
   DisplayObject& operator=(const DisplayObject&) = delete;
 
   CharacterId characterId() const noexcept { return character_id_; }
+
+  /// Per-instance id, unique for the lifetime of the process. See
+  /// isDisplayObjectAlive(object, serial).
+  std::uint64_t serial() const noexcept { return serial_; }
 
   std::int32_t depth() const noexcept { return depth_; }
   void setDepth(std::int32_t depth) noexcept { depth_ = depth; }
@@ -212,6 +224,7 @@ class DisplayObject {
   friend class DisplayObjectContainer;
 
   CharacterId character_id_{0};
+  std::uint64_t serial_{0};
   std::int32_t depth_{0};
   std::string name_;
   Mat2D transform_{};
@@ -265,10 +278,15 @@ class DisplayObjectContainer : public DisplayObject {
 
   /// Ticks every child that is a container; freshly placed ones get one frame
   /// of grace so they are seen on their own frame 1.
-  void advanceChildren();
+  ///
+  /// `serial` is the instance the caller captured before running scripts: a
+  /// walk that resumes after its container was destroyed must not be dispatched
+  /// into whatever now lives at the old address.
+  void advanceChildren(std::uint64_t serial);
 
-  /// Clears the grace flag everywhere in the subtree.
-  void clearFreshFlags();
+  /// Clears the grace flag everywhere in the subtree. See advanceChildren for
+  /// why the caller passes the serial it captured.
+  void clearFreshFlags(std::uint64_t serial);
 
  protected:
   std::vector<std::unique_ptr<DisplayObject>> children_;
@@ -618,6 +636,10 @@ class MovieClipObject final : public DisplayObjectContainer {
   const std::vector<swf::TimelineFrame>* frames_{nullptr};
   std::uint16_t total_frames_{1};
   std::uint16_t current_frame_{1};
+  /// Frame whose control tags have been applied. Frame actions must wait for
+  /// it: Flash builds a frame's display list before running its actions, and
+  /// the placement hook runs earlier still (it registers clip actions).
+  std::uint16_t applied_frame_{0};
   bool playing_{true};
   /// Frame 1's actions wait for the first advance (see deferFirstFrame).
   bool first_frame_pending_{false};

@@ -61,7 +61,7 @@ std::vector<std::uint8_t> buttonMovie(const std::vector<std::uint8_t>& script,
 
 /// CLIPACTIONS bytes for the SWF 6+ layout the fixture movies use.
 std::vector<std::uint8_t> clipActions(
-    const std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>>& records) {
+    const std::vector<reflash::test::ClipActionSpec>& records) {
   return reflash::test::clipActionBlock(records);
 }
 

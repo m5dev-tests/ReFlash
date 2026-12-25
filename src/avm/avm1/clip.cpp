@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "avm/avm1/clip.h"
 
 #include <algorithm>
@@ -549,15 +550,13 @@ void Runtime::dispatchPlacement(DisplayObject& object, const swf::PlaceObjectTag
     }
   }
   // Flash fires initialize and construct when the instance is created, and load
-  // once its first frame is ready; a clip's own frame 1 actions run after these.
+  // once its first frame is ready. Frame 1's actions run afterwards, from the
+  // enterFrame() that follows this hook, so that they see the frame's display
+  // list *and* whatever the clip actions just defined (hoshi1's tiles read
+  // `stgnum`, which only their construct handler sets).
   fireClipEvent(object, swf::ClipEventInitialize);
   fireClipEvent(object, swf::ClipEventConstruct);
   fireClipEvent(object, swf::ClipEventLoad);
-  // The clip entered frame 1 while it was being created, before the script hook
-  // existed; its frame 1 actions run now.
-  if (auto* clip = dynamic_cast<MovieClipObject*>(&object)) {
-    clip->dispatchFrameActions();
-  }
 }
 
 void Runtime::seedTextFields() {
@@ -606,7 +605,7 @@ void Runtime::fireClipEvent(DisplayObject& object, std::uint32_t event) {
     if ((record.events & event) == 0) {
       continue;
     }
-    runScript(object, record.actions);
+    (void)runScript(object, record.actions);
   }
 }
 

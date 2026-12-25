@@ -15,9 +15,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
+#include <execinfo.h>
 #include <filesystem>
+#include <algorithm>
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "avm/avm1/clip.h"
 #include "media/audio.h"
@@ -198,9 +203,72 @@ void dumpTexts(Stage& stage) {
   std::printf("%d text objects\n", found);
 }
 
+/// A clickable cell of a hoshi1-style board: a duplicated clip parked at a
+/// depth that encodes its grid cell (y*1000 + x) and at least 90000.
+struct BoardCell {
+  double x{0.0};
+  double y{0.0};
+  std::uint32_t depth{0};
+};
+
+/// Walks the display list for board cells, in stage pixels.
+void collectBoardCells(reflash::DisplayObject& node, const reflash::Mat2D& parent,
+                       std::vector<BoardCell>& out) {
+  const reflash::Mat2D world = parent * node.transform();
+  if (auto* clip = dynamic_cast<reflash::MovieClipObject*>(&node);
+      clip != nullptr && clip->depth() >= 90000 && clip->visible()) {
+    out.push_back(BoardCell{static_cast<double>(world.tx) + 16.0,
+                            static_cast<double>(world.ty) + 16.0,
+                            static_cast<std::uint32_t>(clip->depth())});
+    return;
+  }
+  if (auto* container = dynamic_cast<reflash::DisplayObjectContainer*>(&node)) {
+    for (const auto& child : container->children()) {
+      collectBoardCells(*child, world, out);
+    }
+  }
+}
+
+}  // namespace
+
+/// Renders an AVM1 value for the `var:` probe command.
+std::string describeValue(reflash::avm1::Runtime& runtime, reflash::Atom value, int depth = 0) {
+  if (value.isUndefined()) return "undefined";
+  if (value.isNull()) return "null";
+  if (value.isBool()) return value.asBool() ? "true" : "false";
+  if (value.isInt()) return std::to_string(value.asInt());
+  if (value.isDouble()) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%g", value.asDouble());
+    return buffer;
+  }
+  if (depth >= 2) return "object";
+  const auto length = runtime.getMember(value, "length");
+  if (length.isNumber()) {
+    const int count = static_cast<int>(length.isInt() ? length.asInt()
+                                                     : static_cast<int>(length.asDouble()));
+    std::string out = "[";
+    for (int i = 0; i < count && i < 64; ++i) {
+      if (i != 0) out += ", ";
+      out += describeValue(runtime, runtime.getMember(value, std::to_string(i)), depth + 1);
+    }
+    return out + "]";
+  }
+  return "object";
+}
+
+namespace {
+void onTerminate() {
+  void* frames[40];
+  const int count = ::backtrace(frames, 40);
+  std::fprintf(stderr, "terminate backtrace:\n");
+  ::backtrace_symbols_fd(frames, count, 2);
+  std::abort();
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+  std::set_terminate(onTerminate);
   if (argc < 3) {
     std::fprintf(stderr, "usage: probe <movie.swf> <script...>\n");
     return 2;
@@ -257,7 +325,8 @@ int main(int argc, char** argv) {
           std::llround(static_cast<double>(tick_count) * samples_per_tick) -
           static_cast<double>(wav->framesWritten()));
       if (frames > 0) {
-        std::vector<float> samples(frames * audio::kChannels);
+        
+std::vector<float> samples(frames * audio::kChannels);
         mixer.mix(samples.data(), frames);
         (void)wav->append(samples.data(), frames);
       }
@@ -305,7 +374,9 @@ int main(int argc, char** argv) {
     }
   };
 
-  std::printf("root=%p frames=%u\n", static_cast<const void*>(&stage.root()),
+  
+
+std::printf("root=%p frames=%u\n", static_cast<const void*>(&stage.root()),
               static_cast<unsigned>(stage.root().totalFrames()));
   bool quit = false;
   for (int i = 2; i < argc && !quit; ++i) {
@@ -313,6 +384,58 @@ int main(int argc, char** argv) {
     if (command == "end") {
       std::printf("root frame %u\n", static_cast<unsigned>(root_frame()));
       quit = true;
+    } else if (command.rfind("auto", 0) == 0) {
+      // Clears a board stage the way a player would: click every cell once,
+      // letting the fall animation run between clicks. `autoN` caps the clicks.
+      const int budget = command.size() > 4 ? std::atoi(command.c_str() + 4) : 60;
+      // A stage is loaded into main.swf between frames 20 ("stagein") and 34;
+      // frame 39 ("stageclear") is the clear. Wait for the stage playhead.
+      for (int i = 0; i < 240 && root_frame() < 29; ++i) {
+        tick();
+      }
+      std::printf("auto: stage frame %u\n", static_cast<unsigned>(root_frame()));
+      std::vector<std::pair<long, long>> clicked;
+      int clicks = 0;
+      int idle = 0;
+      while (clicks < budget && idle < 40) {
+        if (root_frame() >= 39) {
+          std::printf("auto: stage cleared after %d clicks -> frame %u\n", clicks,
+                      static_cast<unsigned>(root_frame()));
+          break;
+        }
+        std::vector<BoardCell> cells;
+        collectBoardCells(stage.root(), reflash::Mat2D::identity(), cells);
+        const BoardCell* next = nullptr;
+        for (const auto& cell : cells) {
+          const auto key = std::make_pair(std::lround(cell.x), std::lround(cell.y));
+          if (std::find(clicked.begin(), clicked.end(), key) == clicked.end()) {
+            next = &cell;
+            break;
+          }
+        }
+        if (next == nullptr) {
+          // Mid-animation the cells sit somewhere new; let them settle.
+          tick();
+          ++idle;
+          continue;
+        }
+        idle = 0;
+        clicked.emplace_back(std::lround(next->x), std::lround(next->y));
+        const double x = next->x;
+        const double y = next->y;
+        const auto depth = next->depth;
+        runtime.mouseMove(x, y);
+        runtime.mouseDown();
+        runtime.mouseUp();
+        ++clicks;
+        std::printf("auto: click %d at (%.0f,%.0f) depth=%u frame=%u\n", clicks, x, y, depth,
+                    static_cast<unsigned>(root_frame()));
+        for (int i = 0; i < 4; ++i) {
+          tick();
+        }
+      }
+      std::printf("auto: %d clicks, root frame %u\n", clicks,
+                  static_cast<unsigned>(root_frame()));
     } else if (command == "scan") {
       // Brute-force the interactive hotspots of the current screen: click a
       // grid and report every point that changes the root frame.
@@ -576,6 +699,12 @@ int main(int argc, char** argv) {
       }
     } else if (command == "texts") {
       dumpTexts(stage);
+    } else if (command.rfind("var:", 0) == 0) {
+      // `var:_root.clear_list` prints an AVM1 variable, expanding arrays and
+      // plain objects a few levels deep so save data can be inspected.
+      const std::string path = command.substr(4);
+      const auto value = runtime.getVariable(path, {}, reflash::Atom::undefined());
+      std::printf("%s = %s\n", path.c_str(), describeValue(runtime, value).c_str());
     } else if (command == "frame") {
       std::printf("root frame %u\n", static_cast<unsigned>(root_frame()));
     } else if (command.rfind("goto:", 0) == 0 || command.rfind("gotos:", 0) == 0) {
