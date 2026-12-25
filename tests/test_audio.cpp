@@ -223,6 +223,49 @@ void testDefineSoundDecode() {
 
 // --- mixer -----------------------------------------------------------------
 
+void testMixerSoftLimit() {
+  // Two copies of a loud tone sum past full scale; the limiter has to keep the
+  // output inside [-1, 1] without parking the peaks at exactly 1.0.
+  audio::AudioMixer mixer;
+  auto sound = std::make_shared<audio::Sound>();
+  const auto samples = tone(1000);
+  sound->samples.resize(samples.size() * audio::kChannels);
+  for (std::size_t i = 0; i < samples.size(); ++i) {
+    const float value = static_cast<float>(samples[i]) / 32768.0f;
+    sound->samples[i * 2] = value;
+    sound->samples[i * 2 + 1] = value;
+  }
+  audio::ChannelOptions options;
+  options.loops = 0;
+  CHECK(mixer.start(sound, options) != 0);
+  CHECK(mixer.start(sound, options) != 0);
+
+  std::vector<float> buffer(512 * audio::kChannels, 0.0f);
+  mixer.mix(buffer.data(), 512);
+  float peak = 0.0f;
+  for (std::size_t frame = 0; frame < 512; ++frame) {
+    peak = std::max(peak, std::fabs(buffer[frame * audio::kChannels]));
+  }
+  CHECK(peak > 0.9f);
+  // A hard clip would park the sum at exactly 1.0; the tanh knee stops short.
+  CHECK(peak < 1.0f);
+}
+
+void testLimitPeakScalesOnlyOvershoot() {
+  // MP3 reconstruction can exceed 0 dBFS; the mixer would hard-clip it, so the
+  // decoder scales the whole sound back to full scale instead.
+  std::vector<float> quiet{0.1f, -0.5f, 0.25f, -0.75f};
+  reflash::audio::limitPeak(quiet);
+  CHECK(quiet[0] == 0.1f);
+  CHECK(quiet[3] == -0.75f);
+
+  std::vector<float> loud{0.5f, -1.259f, 0.25f, 0.0f};
+  reflash::audio::limitPeak(loud);
+  CHECK(std::abs(std::abs(loud[1]) - 1.0f) < 1e-6f);
+  CHECK(std::abs(loud[0] - 0.5f / 1.259f) < 1e-6f);
+  CHECK(std::abs(loud[2] - 0.25f / 1.259f) < 1e-6f);
+}
+
 void testMixerBasics() {
   audio::AudioMixer mixer;
   auto sound = std::make_shared<audio::Sound>();
@@ -621,6 +664,8 @@ int main() {
   testResample();
   testAdpcmDecode();
   testDefineSoundDecode();
+  testMixerSoftLimit();
+  testLimitPeakScalesOnlyOvershoot();
   testMixerBasics();
   testMixerLooping();
   testMixerRange();

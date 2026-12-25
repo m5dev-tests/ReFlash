@@ -62,6 +62,11 @@ std::vector<float> resampleTo44100(std::span<const std::int16_t> interleaved, in
 /// Decodes MPEG audio (ID3 and junk skipped) to 44.1 kHz stereo floats.
 DecodeResult decodeMp3(std::span<const std::uint8_t> data, int seek_samples = 0);
 
+/// Scales `samples` down when their peak exceeds full scale. MP3 reconstruction
+/// overshoots 0 dBFS on loud transients (mpg123's float output keeps that), and
+/// the mixer would hard-clip it; scaling the whole sound keeps the waveform.
+void limitPeak(std::vector<float>& samples);
+
 // --- mixer -----------------------------------------------------------------
 
 /// One playing sound.

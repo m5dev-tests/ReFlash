@@ -275,12 +275,29 @@ class Runtime : public FrameScriptSink {
   Atom duplicateMovieClip(DisplayObject& source, std::string name, std::int32_t depth);
   /// getNextHighestDepth: one past the highest depth in use under `clip`.
   std::int32_t getNextHighestDepth(const DisplayObject& clip) const;
+
+  struct DragState {
+    MovieClipObject* clip{nullptr};
+    /// Grab offset in the clip's parent space; zero when locked to the centre.
+    float offset_x{0.0f};
+    float offset_y{0.0f};
+    bool has_bounds{false};
+    swf::Rect bounds{};
+  };
+  std::optional<DragState> drag_;
   /// swapDepths: moves `clip` to `depth`, swapping with whatever clip already
   /// occupies it. Depths are int32, so large script depths (hoshi1 builds
   /// `_y * 1000 + _x`) neither wrap through 16 bits nor collapse on a clamp.
   void swapDepths(DisplayObject& clip, std::int32_t depth);
   /// removeMovieClip: detaches `clip` from its parent.
   void removeMovieClip(DisplayObject& clip);
+
+  /// startDrag: follows the mouse until stopDrag, optionally locked to the
+  /// clip's registration point and clamped to a parent-space rectangle.
+  void startDrag(MovieClipObject& clip, bool lock_center, std::optional<swf::Rect> bounds);
+  void stopDrag() noexcept { drag_.reset(); }
+  /// Applies the current drag once per tick; a no-op without a dragged clip.
+  void updateDrag();
 
   /// Fires `event` on every listener registered with `loader`.
   void fireLoaderEvent(Atom loader, std::string_view event, DisplayObject* target,

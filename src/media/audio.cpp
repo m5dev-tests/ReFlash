@@ -238,6 +238,20 @@ std::vector<float> resampleTo44100(std::span<const std::int16_t> interleaved, in
   return out;
 }
 
+void limitPeak(std::vector<float>& samples) {
+  float peak = 0.0f;
+  for (const float sample : samples) {
+    peak = std::max(peak, std::abs(sample));
+  }
+  if (peak <= 1.0f) {
+    return;
+  }
+  const float gain = 1.0f / peak;
+  for (float& sample : samples) {
+    sample *= gain;
+  }
+}
+
 DecodeResult decodeMp3(std::span<const std::uint8_t> data, int seek_samples) {
   DecodeResult result;
 #if defined(REFLASH_HAVE_MPG123)
@@ -317,6 +331,7 @@ DecodeResult decodeMp3(std::span<const std::uint8_t> data, int seek_samples) {
     skip = 0;
   }
   decoded.erase(decoded.begin(), decoded.begin() + static_cast<std::ptrdiff_t>(skip));
+  limitPeak(decoded);
   result.sound.samples = std::move(decoded);
   return result;
 #else
@@ -348,6 +363,7 @@ DecodeResult decodeMp3(std::span<const std::uint8_t> data, int seek_samples) {
     return result;
   }
   result.sound.samples = resampleTo44100(pcm, channels, rate);
+  limitPeak(result.sound.samples);
   if (result.sound.samples.empty()) {
     result.error = "MP3 resample produced nothing";
     return result;
@@ -562,6 +578,24 @@ float AudioMixer::pan(std::uint64_t channel) const {
   return 0.0f;
 }
 
+namespace {
+
+/// Soft limiter for the mixed bus: linear below the knee, tanh above it. The
+/// curve is continuous in value and slope at the knee, so loud material rounds
+/// off instead of acquiring the flat-topped harmonics of a hard clip.
+float softLimit(float value) {
+  constexpr float knee = 0.7f;
+  const float magnitude = std::abs(value);
+  if (magnitude <= knee) {
+    return value;
+  }
+  const float over = (magnitude - knee) / (1.0f - knee);
+  const float limited = knee + (1.0f - knee) * std::tanh(over);
+  return std::copysign(limited, value);
+}
+
+}  // namespace
+
 void AudioMixer::mix(float* out, std::size_t frames) {
   if (out == nullptr) {
     return;
@@ -616,8 +650,7 @@ void AudioMixer::mix(float* out, std::size_t frames) {
 
   float peak = 0.0f;
   for (std::size_t i = 0; i < frames * kChannels; ++i) {
-    // Hard-clip: the device expects [-1, 1].
-    out[i] = std::clamp(out[i], -1.0f, 1.0f);
+    out[i] = softLimit(out[i]);
     peak = std::max(peak, std::abs(out[i]));
   }
   last_peak_ = peak;

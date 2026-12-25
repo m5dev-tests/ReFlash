@@ -229,7 +229,13 @@ bool SdlHost::openAudio(std::string* error) {
   want.freq = audio::kSampleRate;
   want.format = AUDIO_F32SYS;
   want.channels = audio::kChannels;
+#if defined(__EMSCRIPTEN__)
+  // WebAudio runs the queue in a ScriptProcessor; a larger block survives the
+  // browser's timer jitter between the 30 Hz frame pushes without underrunning.
+  want.samples = 2048;
+#else
   want.samples = 1024;
+#endif
   want.callback = nullptr;  // queue API: the host pushes one frame at a time
   audio_device_ = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
   if (audio_device_ == 0) {

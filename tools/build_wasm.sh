@@ -8,6 +8,12 @@
 #
 #   --preload-file /tmp/hoshi1@/hoshi1   bake the movies into MEMFS so the page
 #                                        can boot /hoshi1/main.swf without a pick
+#   --font PATH                          preload PATH as /fonts/<basename>; the
+#                                        default is a Latin face (DejaVu), since
+#                                        MEMFS has no /usr/share/fonts. Pass a
+#                                        CJK face (e.g. NotoSansCJK-Regular.ttc,
+#                                        ~19 MB) when the movie shows Japanese.
+#   --no-fonts                           skip the default font preload
 #   --emsdk /tmp/emsdk                   emsdk checkout to source (default: the
 #                                        emcc already on PATH, else /tmp/emsdk)
 #   --out build-wasm                     output directory (default: build-wasm)
@@ -23,6 +29,8 @@ out="$root/build-wasm"
 emsdk="${EMSDK:-/tmp/emsdk}"
 preloads=()
 extra_cmake=()
+fonts=()
+default_fonts=1
 
 while (($# > 0)); do
   case "$1" in
@@ -30,6 +38,15 @@ while (($# > 0)); do
       (($# >= 2)) || { echo "--preload-file needs SRC[@DEST]" >&2; exit 2; }
       preloads+=("$2")
       shift 2
+      ;;
+    --font)
+      (($# >= 2)) || { echo "--font needs PATH" >&2; exit 2; }
+      fonts+=("$2")
+      shift 2
+      ;;
+    --no-fonts)
+      default_fonts=0
+      shift
       ;;
     --emsdk)
       (($# >= 2)) || { echo "--emsdk needs a path" >&2; exit 2; }
@@ -63,6 +80,26 @@ if ! command -v emcc >/dev/null 2>&1; then
 fi
 
 link_flags=()
+if ((default_fonts)) && ((${#fonts[@]} == 0)); then
+  for candidate in \
+    /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+    /usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf \
+    /usr/share/fonts/truetype/freefont/FreeSans.ttf; do
+    if [[ -f "$candidate" ]]; then
+      fonts+=("$candidate")
+      break
+    fi
+  done
+  if ((${#fonts[@]} == 0)); then
+    echo "warning: no font found to preload; device-font text will not render" >&2
+  fi
+fi
+for font in "${fonts[@]:-}"; do
+  [[ -n "$font" ]] || continue
+  [[ -f "$font" ]] || { echo "no such font: $font" >&2; exit 1; }
+  preloads+=("$font@/fonts/$(basename "$font")")
+done
+
 for spec in "${preloads[@]:-}"; do
   [[ -n "$spec" ]] || continue
   src="${spec%@*}"

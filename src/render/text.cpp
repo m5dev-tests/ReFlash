@@ -1,6 +1,7 @@
 #include "render/text.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -149,6 +150,18 @@ int tinyCellPixels(float font_height_px) {
 /// `wide` asks for a face with Japanese coverage (CJK first, Latin as fallback).
 std::string findSystemFont(bool wide) {
   static const std::array<std::string, 2> paths = [] {
+    // Bundled fonts come first: the WebAssembly build has no /usr/share/fonts,
+    // so tools/build_wasm.sh preloads the faces it needs under /fonts.
+    static const char* const bundled_latin[] = {
+        "/fonts/DejaVuSans.ttf",
+        "/fonts/LiberationSans-Regular.ttf",
+    };
+    static const char* const bundled_cjk[] = {
+        "/fonts/NotoSansCJK-Regular.ttc",
+        "/fonts/NotoSansCJKjp-Regular.otf",
+        "/fonts/DroidSansFallbackFull.ttf",
+        "/fonts/DejaVuSans.ttf",
+    };
     static const char* const latin[] = {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
@@ -167,20 +180,23 @@ std::string findSystemFont(bool wide) {
         "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
     };
+    const auto firstExisting = [](const char* const* begin, const char* const* end) {
+      for (const char* const* candidate = begin; candidate != end; ++candidate) {
+        std::error_code error;
+        if (std::filesystem::exists(*candidate, error) && !error) {
+          return std::string{*candidate};
+        }
+      }
+      return std::string{};
+    };
     std::array<std::string, 2> found{};
-    for (const char* candidate : cjk) {
-      std::error_code error;
-      if (std::filesystem::exists(candidate, error) && !error) {
-        found[1] = candidate;
-        break;
-      }
+    found[1] = firstExisting(std::begin(bundled_cjk), std::end(bundled_cjk));
+    if (found[1].empty()) {
+      found[1] = firstExisting(std::begin(cjk), std::end(cjk));
     }
-    for (const char* candidate : latin) {
-      std::error_code error;
-      if (std::filesystem::exists(candidate, error) && !error) {
-        found[0] = candidate;
-        break;
-      }
+    found[0] = firstExisting(std::begin(bundled_latin), std::end(bundled_latin));
+    if (found[0].empty()) {
+      found[0] = firstExisting(std::begin(latin), std::end(latin));
     }
     return found;
   }();
@@ -1047,29 +1063,39 @@ std::optional<TextRenderResult> renderText(const swf::TextDefinition& text,
   int max_y =
       std::max(1, static_cast<int>(std::ceil(static_cast<float>(bounds.height()) * px_per_twip)));
 
+  // DefineText places glyph runs in text space and maps that space into the
+  // parent with TextMatrix; TextBounds is already expressed after that matrix.
+  const swf::Matrix& text_matrix = text.text_matrix;
+  const float matrix_scale = std::hypot(text_matrix.scale_x, text_matrix.rotate_skew1);
+  const auto to_parent = [&text_matrix](float x, float y) {
+    return std::array<float, 2>{text_matrix.scale_x * x + text_matrix.rotate_skew0 * y +
+                                    text_matrix.translate_x,
+                                text_matrix.rotate_skew1 * x + text_matrix.scale_y * y +
+                                    text_matrix.translate_y};
+  };
+
   for (const auto& run : text.runs) {
     const swf::Font* font = fonts != nullptr ? fonts(run.font_id) : nullptr;
     if (font == nullptr || run.text_height == 0) {
       continue;
     }
     const float em = static_cast<float>(font->emSquare());
-    const float glyph_scale = (static_cast<float>(run.text_height) / em) * options.scale;
+    const float glyph_scale = (static_cast<float>(run.text_height) / em) * options.scale *
+                              (matrix_scale > 0.0f ? matrix_scale : 1.0f);
     const float units_to_px = glyph_scale / swf::kTwipsPerPixel;
     float pen_twips = static_cast<float>(run.x_offset);
-    // TEXTRECORD y_offset is the top of the line, not the baseline: glyph
-    // outlines hang below it by the font's ascent.
-    float ascent_units = em * 0.8f;
-    if (font->layout.present && font->layout.ascent > 0) {
-      ascent_units = static_cast<float>(font->layout.ascent);
-    }
-    const float ascent_twips = ascent_units * static_cast<float>(run.text_height) / em;
-    const float baseline_px = (static_cast<float>(run.y_offset) + ascent_twips -
-                               static_cast<float>(bounds.ymin)) * px_per_twip;
+    // y_offset positions the baseline: glyph outlines extend above it.
+    const auto baseline =
+        to_parent(static_cast<float>(run.x_offset), static_cast<float>(run.y_offset));
+    const float baseline_px = (baseline[1] - static_cast<float>(bounds.ymin)) * px_per_twip;
     for (const auto& entry : run.glyphs) {
       if (entry.glyph_index < font->glyphs.size()) {
         auto raster = rasterizeGlyph(font->glyphs[entry.glyph_index], glyph_scale, run.color);
         if (raster && !raster->surface.empty()) {
-          const float pen_px = (pen_twips - static_cast<float>(bounds.xmin)) * px_per_twip;
+          const float pen_px =
+              (to_parent(pen_twips, static_cast<float>(run.y_offset))[0] -
+               static_cast<float>(bounds.xmin)) *
+              px_per_twip;
           const int x = static_cast<int>(std::lround(
               pen_px + static_cast<float>(raster->bounds.xmin) * units_to_px));
           const int y = static_cast<int>(std::lround(

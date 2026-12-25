@@ -475,6 +475,7 @@ void Runtime::installHooksOn(DisplayObject& object) {
 
 void Runtime::advance(double delta_ms) {
   elapsed_ms_ += delta_ms;
+  updateDrag();
   for (auto& interval : intervals_) {
     interval.elapsed_ms += delta_ms;
     if (interval.interval_ms <= 0.0) {
@@ -1906,6 +1907,30 @@ Atom Runtime::clipMethod(DisplayObject& clip, std::string_view name) {
       return Atom::undefined();
     });
   }
+  if (name == "startDrag") {
+    return bind("startDrag", [target](Runtime& runtime, Atom, std::span<const Atom> args) {
+      auto* movie_clip = dynamic_cast<MovieClipObject*>(target);
+      if (movie_clip == nullptr) {
+        return Atom::undefined();
+      }
+      const bool lock_center = args.empty() || args[0].toBoolean();
+      std::optional<swf::Rect> bounds;
+      if (args.size() >= 5) {
+        // startDrag passes (left, top, right, bottom); swf::Rect stores xmin,
+        // xmax, ymin, ymax.
+        bounds = swf::Rect{args[1].toInt32(), args[3].toInt32(), args[2].toInt32(),
+                           args[4].toInt32()};
+      }
+      runtime.startDrag(*movie_clip, lock_center, bounds);
+      return Atom::undefined();
+    });
+  }
+  if (name == "stopDrag") {
+    return bind("stopDrag", [](Runtime& runtime, Atom, std::span<const Atom>) {
+      runtime.stopDrag();
+      return Atom::undefined();
+    });
+  }
   if (name == "getNextHighestDepth") {
     return bind("getNextHighestDepth", [this, target](Runtime&, Atom, std::span<const Atom>) {
       return Atom::makeInt(getNextHighestDepth(*target));
@@ -2404,6 +2429,64 @@ void Runtime::swapDepths(DisplayObject& clip, std::int32_t depth) {
   container->sortChildren();
 }
 
+void Runtime::startDrag(MovieClipObject& clip, bool lock_center,
+                        std::optional<swf::Rect> bounds) {
+  DragState state;
+  state.clip = &clip;
+  if (bounds.has_value()) {
+    state.has_bounds = true;
+    state.bounds = *bounds;
+  }
+  if (!lock_center) {
+    // Keep the grab point under the cursor: the mouse and the clip's position
+    // are both resolved into the parent's coordinate space.
+    Mat2D parent_world;
+    if (DisplayObject* parent = clip.parent()) {
+      parent_world = parent->transform();
+      for (DisplayObject* up = parent->parent(); up != nullptr; up = up->parent()) {
+        parent_world = up->transform() * parent_world;
+      }
+    }
+    if (const auto inverse = parent_world.inverse()) {
+      const Vec2 local = inverse->apply(
+          Vec2{static_cast<float>(mouse_x_), static_cast<float>(mouse_y_)});
+      state.offset_x = clip.transform().tx - local.x;
+      state.offset_y = clip.transform().ty - local.y;
+    }
+  }
+  drag_ = state;
+}
+
+void Runtime::updateDrag() {
+  if (!drag_.has_value() || drag_->clip == nullptr) {
+    return;
+  }
+  DragState& state = *drag_;
+  Mat2D parent_world;
+  if (DisplayObject* parent = state.clip->parent()) {
+    parent_world = parent->transform();
+    for (DisplayObject* up = parent->parent(); up != nullptr; up = up->parent()) {
+      parent_world = up->transform() * parent_world;
+    }
+  }
+  const auto inverse = parent_world.inverse();
+  if (!inverse.has_value()) {
+    return;
+  }
+  const Vec2 local =
+      inverse->apply(Vec2{static_cast<float>(mouse_x_), static_cast<float>(mouse_y_)});
+  float x = local.x + state.offset_x;
+  float y = local.y + state.offset_y;
+  if (state.has_bounds) {
+    x = std::clamp(x, static_cast<float>(state.bounds.xmin), static_cast<float>(state.bounds.xmax));
+    y = std::clamp(y, static_cast<float>(state.bounds.ymin), static_cast<float>(state.bounds.ymax));
+  }
+  Mat2D transform = state.clip->transform();
+  transform.tx = x;
+  transform.ty = y;
+  state.clip->setTransform(transform);
+}
+
 void Runtime::removeMovieClip(DisplayObject& clip) {
   DisplayObject* parent = clip.parent();
   if (parent == nullptr || !parent->isContainer()) {
@@ -2558,6 +2641,12 @@ void Runtime::playFrameSounds(MovieClipObject& clip, const swf::TimelineFrame& f
                  .first;
   }
   if (cached->second != nullptr) {
+    if (std::getenv("REFLASH_TRACE_SOUND") != nullptr) {
+      std::fprintf(stderr, "[stream] queue frames=%zu rate=%u stereo=%d fmt=%d\n",
+                   cached->second->frames(), movie->stream_head->sample_rate,
+                   movie->stream_head->is_stereo ? 1 : 0,
+                   static_cast<int>(movie->stream_head->format));
+    }
     mixer_->queueStream(cached->second);
   }
 }

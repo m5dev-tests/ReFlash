@@ -408,11 +408,11 @@ std::optional<TextDefinition> parseDefineText(TagCode code, std::span<const std:
     if ((flags & 0x80) == 0) {
       break;
     }
-    // Bits are: type, style-present, reserved[2], colour, font, x, y.
-    const bool has_font = (flags & 0x04) != 0;
-    const bool has_color = (flags & 0x08) != 0;
-    const bool has_x_offset = (flags & 0x02) != 0;
-    const bool has_y_offset = (flags & 0x01) != 0;
+    // Bits after type/style-present/reserved: font, colour, y offset, x offset.
+    const bool has_font = (flags & 0x08) != 0;
+    const bool has_color = (flags & 0x04) != 0;
+    const bool has_y_offset = (flags & 0x02) != 0;
+    const bool has_x_offset = (flags & 0x01) != 0;
     if (has_font) {
       state.font_id = parser.u16();
     }

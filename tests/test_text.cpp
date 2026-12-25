@@ -255,41 +255,56 @@ struct TextRunSpec {
   swf::Rgba color{255, 0, 0, 255};
   std::int32_t x_offset{0};
   std::int32_t y_offset{0};
+  /// Style flags to emit: font, colour, x offset, y offset.
+  bool emit_font{true};
+  bool emit_color{true};
+  bool emit_x{true};
+  bool emit_y{true};
   std::vector<std::pair<std::uint16_t, std::int32_t>> glyphs;
 };
 
 /// DefineText (tag 11) / DefineText2 (tag 33) payload.
 std::vector<std::uint8_t> tagDefineText(std::uint16_t character_id, const swf::Rect& bounds,
-                                        const std::vector<TextRunSpec>& runs, bool text2) {
+                                        const std::vector<TextRunSpec>& runs, bool text2,
+                                        const swf::Matrix& text_matrix = swf::Matrix{}) {
   BitWriter writer;
   writer.u16(character_id);
   writer.rect(bounds);
-  swf::Matrix identity;
-  writer.matrix(identity);
+  writer.matrix(text_matrix);
   writer.u8(16);  // GlyphBits
   writer.u8(16);  // AdvanceBits
 
   for (const auto& run : runs) {
-    // TypeFlag, StyleFlagsPresent, reserved[2], HasColor, HasFont, HasXOffset,
-    // HasYOffset.
+    // TypeFlag, StyleFlagsPresent, reserved[2], HasFont, HasColor, HasYOffset,
+    // HasXOffset.
     writer.ub(1, 1);
     writer.ub(1, 0);
     writer.ub(2, 0);
-    writer.ub(1, 1);
-    writer.ub(1, 1);
-    writer.ub(1, 1);
-    writer.ub(1, 1);
-    writer.u16(run.font_id);
-    if (text2) {
-      writer.rgba(run.color);
-    } else {
-      writer.u8(run.color.r);
-      writer.u8(run.color.g);
-      writer.u8(run.color.b);
+    writer.ub(1, run.emit_font ? 1 : 0);
+    writer.ub(1, run.emit_color ? 1 : 0);
+    writer.ub(1, run.emit_y ? 1 : 0);
+    writer.ub(1, run.emit_x ? 1 : 0);
+    if (run.emit_font) {
+      writer.u16(run.font_id);
     }
-    writer.u16(static_cast<std::uint16_t>(run.x_offset));
-    writer.u16(static_cast<std::uint16_t>(run.y_offset));
-    writer.u16(run.text_height);
+    if (run.emit_color) {
+      if (text2) {
+        writer.rgba(run.color);
+      } else {
+        writer.u8(run.color.r);
+        writer.u8(run.color.g);
+        writer.u8(run.color.b);
+      }
+    }
+    if (run.emit_x) {
+      writer.u16(static_cast<std::uint16_t>(run.x_offset));
+    }
+    if (run.emit_y) {
+      writer.u16(static_cast<std::uint16_t>(run.y_offset));
+    }
+    if (run.emit_font) {
+      writer.u16(run.text_height);
+    }
     writer.u8(static_cast<std::uint8_t>(run.glyphs.size()));
     for (const auto& [index, advance] : run.glyphs) {
       writer.ub(16, index);
@@ -372,11 +387,18 @@ std::vector<std::uint8_t> tagDefineEditText(const EditTextSpec& spec) {
   return tags;
 }
 
-std::vector<std::uint8_t> placeObject2(std::uint16_t character_id, std::uint16_t depth) {
+std::vector<std::uint8_t> placeObject2(std::uint16_t character_id, std::uint16_t depth,
+                                      std::int32_t translate_y_twips = 0) {
   BitWriter writer;
-  writer.u8(0x02);  // HasCharacter
+  swf::Matrix placement;
+  placement.translate_y = translate_y_twips;
+  const bool has_matrix = translate_y_twips != 0;
+  writer.u8(static_cast<std::uint8_t>(0x02 | (has_matrix ? 0x04 : 0x00)));
   writer.u16(depth);
   writer.u16(character_id);
+  if (has_matrix) {
+    writer.matrix(placement);
+  }
   std::vector<std::uint8_t> tags;
   reflash::test::appendTag(tags, swf::TagCode::PlaceObject2, writer.data());
   return tags;
@@ -522,10 +544,9 @@ void testStaticTextRendersInk() {
   FontSpec font = squareFont(1, 800, 800);
   TextRunSpec run;
   run.glyphs = {{0, 800}};
-  // y_offset is the top of the line; the baseline is one ascent below it
-  // (0.8 em = 320 twips for this 400-twip font), so 72 puts the 15.6 px glyph
-  // at y 4..20 inside the 25 px box.
-  run.y_offset = 72;
+  // y_offset places the baseline; the 15.6 px glyph hangs one ascent above it,
+  // so a 16 px baseline puts the ink at y 0..16 inside the 25 px box.
+  run.y_offset = 320;
   // 50 x 25 pixels; the glyph is 15.6 px tall.
   const auto tags = concat({tagDefineFont2(font, false),
                             tagDefineText(10, swf::Rect{0, 1000, 0, 500}, {run}, false),
@@ -555,20 +576,21 @@ void testStaticTextRendersInk() {
   CHECK(near(red.height(), 16, 2));
   CHECK(near(red.width(), 12, 2));
   CHECK(near(red.min_x, 0, 2));
-  CHECK(near(red.min_y, 4, 3));
+  CHECK(near(red.min_y, 0, 3));
 }
 
-/// Regression: glyph ink that sits above the baseline must not be clipped away
-/// when the line starts at the top of the box (y_offset 0).
+/// Regression: glyph ink above the baseline must not be clipped away when the
+/// baseline sits at the top of the box (y_offset 0).
 void testStaticTextLineTopKeepsInk() {
   std::printf("static text keeps ink above the baseline\n");
   FontSpec font = squareFont(1, 800, 800);
   TextRunSpec run;
   run.glyphs = {{0, 800}};
   run.y_offset = 0;
+  // Placed 50 px down so the overhanging ink stays inside the stage.
   const auto tags = concat({tagDefineFont2(font, false),
                             tagDefineText(10, swf::Rect{0, 1000, 0, 500}, {run}, false),
-                            placeObject2(10, 1), reflash::test::tagShowFrame()});
+                            placeObject2(10, 1, 1000), reflash::test::tagShowFrame()});
   const auto movie_bytes = reflash::test::buildMovie(kStage, 24.0f, 1, tags);
   const auto reader = swf::Reader::open(movie_bytes);
   CHECK(reader.has_value());
@@ -585,10 +607,9 @@ void testStaticTextLineTopKeepsInk() {
   stage.render(backend);
   const InkBox red = inkBoxOfColour(stage.surface(), kRed);
   CHECK(!red.empty());
-  // The whole 15.6 px glyph is drawn, starting at the top of the box.
+  // The whole 15.6 px glyph is drawn, hanging above the zero baseline.
   CHECK(near(red.height(), 16, 2));
-  CHECK(red.min_y >= 0);
-  CHECK(near(red.min_y, 1, 3));
+  CHECK(near(red.min_y, 34, 3));
 }
 
 void testStaticTextAdvances() {
@@ -948,6 +969,70 @@ void testTextFieldTextMutation() {
 
 }  // namespace
 
+/// Regression: TEXTRECORD style flags put font at 0x08, colour at 0x04, y
+/// offset at 0x02 and x offset at 0x01. A record that omits the x offset must
+/// not shift the y offset into it (real files hit this: main.swf's tile
+/// numbers carry only a y offset).
+void testTextRecordStyleFlags() {
+  std::printf("text record style flags\n");
+  FontSpec font = squareFont(1, 800, 800);
+  TextRunSpec run;
+  run.glyphs = {{0, 800}};
+  run.x_offset = 999;
+  run.y_offset = 200;
+  run.emit_x = false;
+  const auto tags = tagDefineText(10, swf::Rect{0, 1000, 0, 500}, {run}, false);
+  swf::TagWalker walker{tags};
+  const auto tag = walker.next();
+  CHECK(tag && tag->code == swf::TagCode::DefineText);
+  const auto text = swf::parseDefineText(swf::TagCode::DefineText, walker.payload(*tag));
+  CHECK(text.has_value());
+  if (!text || text->runs.empty()) {
+    return;
+  }
+  CHECK(text->runs[0].x_offset == 0);
+  CHECK(text->runs[0].y_offset == 200);
+  CHECK(text->runs[0].text_height == 400);
+  CHECK(text->runs[0].font_id == 1);
+  CHECK(text->runs[0].glyphs.size() == 1);
+  (void)font;
+}
+
+/// DefineText lays glyphs out in text space and maps them with TextMatrix; the
+/// tag's TextBounds already includes that matrix, so the ink must land on it.
+void testStaticTextUsesTextMatrix() {
+  std::printf("static text applies its text matrix\n");
+  FontSpec font = squareFont(1, 800, 800);
+  TextRunSpec run;
+  run.glyphs = {{0, 800}};
+  run.y_offset = 320;
+  swf::Matrix text_matrix;
+  text_matrix.translate_x = 1000;  // 50 px
+  const auto tags = concat({tagDefineFont2(font, false),
+                            tagDefineText(10, swf::Rect{1000, 2000, 0, 500}, {run}, false,
+                                          text_matrix),
+                            placeObject2(10, 1), reflash::test::tagShowFrame()});
+  const auto movie_bytes = reflash::test::buildMovie(kStage, 24.0f, 1, tags);
+  const auto reader = swf::Reader::open(movie_bytes);
+  CHECK(reader.has_value());
+  if (!reader) {
+    return;
+  }
+  const auto movie = reflash::buildMovieDefinition(*reader);
+  CHECK(movie.has_value());
+  if (!movie) {
+    return;
+  }
+  reflash::Stage stage(*movie);
+  reflash::BackendSW backend;
+  stage.render(backend);
+  const InkBox red = inkBoxOfColour(stage.surface(), kRed);
+  CHECK(!red.empty());
+  CHECK(near(red.min_x, 50, 2));
+  CHECK(near(red.width(), 12, 2));
+  CHECK(near(red.min_y, 0, 3));
+}
+
 int main() {
   std::printf("text tests\n");
   testDefineFont2Parsing();
@@ -956,6 +1041,8 @@ int main() {
   testDefineTextParsing();
   testStaticTextRendersInk();
   testStaticTextLineTopKeepsInk();
+  testTextRecordStyleFlags();
+  testStaticTextUsesTextMatrix();
   testStaticTextAdvances();
   testDefineText2AlphaAndFont3Scale();
   testDefineEditTextParsing();

@@ -193,9 +193,13 @@ if(REFLASH_BUILD_PLAYER)
     # are preloaded), driven by web/index.html through requestAnimationFrame.
     set(REFLASH_WASM_LINK_FLAGS "" CACHE STRING
         "Extra emcc link flags for the browser player, e.g. --preload-file")
-    separate_arguments(REFLASH_WASM_LINK_FLAGS_LIST UNIX_COMMAND "${REFLASH_WASM_LINK_FLAGS}")
     set_target_properties(reflash PROPERTIES SUFFIX ".js" OUTPUT_NAME "reflash")
-    target_link_options(reflash PRIVATE ${REFLASH_WASM_LINK_FLAGS_LIST}
+    if(REFLASH_WASM_LINK_FLAGS)
+      # SHELL: keeps the string verbatim: target_link_options de-duplicates
+      # plain items, which would collapse repeated --preload-file flags.
+      target_link_options(reflash PRIVATE "SHELL:${REFLASH_WASM_LINK_FLAGS}")
+    endif()
+    target_link_options(reflash PRIVATE
       -sUSE_ZLIB=1
       -sUSE_LIBPNG=1
       -sUSE_LIBJPEG=1

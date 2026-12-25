@@ -1390,6 +1390,68 @@ void testDuplicateMovieClipCopiesVariablesAndDepth() {
   CHECK(runtime.getVariable("born", {}, copy).toNumber() == 1.0);
 }
 
+void testStartDragFollowsMouseAndStops() {
+  // startDrag(lock, l, t, r, b) moves the clip with the cursor each tick and
+  // clamps it to the given parent-space rectangle; stopDrag releases it.
+  auto tags = tagDefineSprite(7, 1, tagShowFrame());
+  appendTags(tags, tagExportAssets({{7, "sym"}}));
+  appendTags(tags, tagShowFrame());
+
+  const auto bytes = buildMovie(swf::Rect{0, 0, 200, 200}, 24.0f, 1, tags);
+  Fixture fixture{bytes};
+  CHECK(fixture.ok());
+  if (!fixture.ok()) {
+    return;
+  }
+  reflash::avm1::Runtime runtime{*fixture.movie, *fixture.stage};
+  runtime.installHooks();
+  auto& root = fixture.stage->root();
+  root.rebuild();
+  runtime.runFrameActions(root, fixture.movie->frames[0]);
+
+  const auto clip_atom = runtime.attachMovie(root, "sym", "piece", 2);
+  auto* clip = dynamic_cast<reflash::MovieClipObject*>(runtime.resolveClip(clip_atom));
+  CHECK(clip != nullptr);
+  if (clip == nullptr) {
+    return;
+  }
+  runtime.setMember(clip_atom, "_x", reflash::Atom::makeInt(10));
+  runtime.setMember(clip_atom, "_y", reflash::Atom::makeInt(20));
+
+  // Locked drag: the registration point snaps to the cursor.
+  runtime.setMousePosition(40.0, 50.0);
+  runtime.startDrag(*clip, true, std::nullopt);
+  runtime.advance(10.0);
+  CHECK(clip->transform().tx == 40.0f);
+  CHECK(clip->transform().ty == 50.0f);
+
+  // Bounds clamp the drag to the rectangle.
+  runtime.setMousePosition(400.0, 400.0);
+  runtime.startDrag(*clip, true, swf::Rect{0, 100, 0, 120});
+  runtime.advance(10.0);
+  CHECK(clip->transform().tx == 100.0f);
+  CHECK(clip->transform().ty == 120.0f);
+
+  // stopDrag freezes the clip where it is.
+  runtime.stopDrag();
+  runtime.setMousePosition(5.0, 5.0);
+  runtime.advance(10.0);
+  CHECK(clip->transform().tx == 100.0f);
+  CHECK(clip->transform().ty == 120.0f);
+
+  // Unlocked drag keeps the grab offset: grabbing 10 px right of the origin
+  // leaves the clip 10 px right of the cursor.
+  runtime.setMember(clip_atom, "_x", reflash::Atom::makeInt(60));
+  runtime.setMember(clip_atom, "_y", reflash::Atom::makeInt(70));
+  runtime.setMousePosition(50.0, 60.0);
+  runtime.startDrag(*clip, false, std::nullopt);
+  runtime.setMousePosition(90.0, 100.0);
+  runtime.advance(10.0);
+  CHECK(clip->transform().tx == 100.0f);
+  CHECK(clip->transform().ty == 110.0f);
+  checkNoWarnings(runtime, __LINE__);
+}
+
 int main() {
   testDoActionParsing();
   testClipActionsParsing();
@@ -1412,6 +1474,7 @@ int main() {
   testScriptCreatedClipCanBeRemovedAtRootDepth();
   testSwapDepthsWidensBeyond16Bits();
   testDuplicateMovieClipCopiesVariablesAndDepth();
+  testStartDragFollowsMouseAndStops();
   testSetVariablePutsValueOnTop();
   testRuntimeTargetResolution();
   testGetTimerCountsMovieTime();
