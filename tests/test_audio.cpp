@@ -887,6 +887,67 @@ void testStreamDecoderKeepsReservoir() {
   CHECK(after_reset.frames() > 0);
 }
 
+/// A decoder stops wherever the MP3 ends, so an unramped channel starts and
+/// cuts at full gain: that step is the pop the browser reports at sound end
+/// and on every loop seam. The mixer ramps both ends over a few milliseconds.
+void testMixerDeclicksChannelEnds() {
+  audio::AudioMixer mixer;
+  auto sound = std::make_shared<audio::Sound>();
+  constexpr std::size_t kFrames = 4410;  // 100 ms of a steady 0.5
+  sound->samples.assign(kFrames * audio::kChannels, 0.5f);
+
+  audio::ChannelOptions options;
+  options.loops = 0;
+  options.pan = 0.0f;
+  options.volume = 1.0f;
+  const auto channel = mixer.start(sound, options);
+  CHECK(channel != 0);
+
+  std::vector<float> out(kFrames * audio::kChannels, 0.0f);
+  mixer.mix(out.data(), kFrames);
+
+  const float first = out[0];
+  const float second = out[2];
+  const float middle = out[(kFrames / 2) * audio::kChannels];
+  const float last = out[(kFrames - 1) * audio::kChannels];
+  CHECK(std::abs(first) < 0.02f);
+  CHECK(second > first);
+  // Constant-power panning puts 0.5 * cos(45 deg) on the left channel.
+  CHECK(std::abs(middle - 0.5f * 0.70710678f) < 0.02f);
+  CHECK(last < 0.02f);
+
+  // No sample-to-sample step anywhere: a pop is a step, not a level.
+  float worst_step = 0.0f;
+  for (std::size_t i = 2; i < out.size(); i += 2) {
+    worst_step = std::max(worst_step, std::abs(out[i] - out[i - 2]));
+  }
+  CHECK(worst_step < 0.02f);
+}
+
+/// The ramp must not swallow a short one-shot: a 10 ms click still reaches
+/// full gain in its middle.
+void testMixerDeclickKeepsShortSoundsAudible() {
+  audio::AudioMixer mixer;
+  auto sound = std::make_shared<audio::Sound>();
+  constexpr std::size_t kFrames = 441;  // 10 ms
+  sound->samples.assign(kFrames * audio::kChannels, 0.5f);
+
+  audio::ChannelOptions options;
+  options.loops = 0;
+  const auto channel = mixer.start(sound, options);
+  CHECK(channel != 0);
+
+  std::vector<float> out(kFrames * audio::kChannels, 0.0f);
+  mixer.mix(out.data(), kFrames);
+  float peak = 0.0f;
+  for (std::size_t i = 0; i < out.size(); i += 2) {
+    peak = std::max(peak, std::abs(out[i]));
+  }
+  CHECK(peak > 0.32f);
+  CHECK(std::abs(out[0]) < 0.02f);
+  CHECK(out[(kFrames - 1) * audio::kChannels] < 0.02f);
+}
+
 int main() {
   testPcmDecode();
   testResample();
@@ -895,6 +956,8 @@ int main() {
   testMixerSoftLimit();
   testLimitPeakSoftLimitsOvershoot();
   testMixerBasics();
+  testMixerDeclicksChannelEnds();
+  testMixerDeclickKeepsShortSoundsAudible();
   testMixerLooping();
   testMixerRange();
   testMixerStream();

@@ -87,6 +87,29 @@ int16_t clamp16(int value) {
   return static_cast<int16_t>(std::clamp(value, -32768, 32767));
 }
 
+/// Fade applied to each end of a mixed channel: 1.5 ms removes the step a
+/// decoder leaves behind without smearing short UI clicks (which are ~10 ms).
+constexpr std::size_t kDeclickFrames = 66;
+
+/// Linear ramp in/out over `length` frames, scaled to 1.0 in the middle.
+float declickGain(std::size_t offset, std::size_t length) {
+  if (length <= 1) {
+    return 1.0f;
+  }
+  const std::size_t fade = std::min(kDeclickFrames, length / 2);
+  if (fade == 0) {
+    return 1.0f;
+  }
+  if (offset < fade) {
+    return static_cast<float>(offset) / static_cast<float>(fade);
+  }
+  const std::size_t remaining = length - offset;
+  if (remaining <= fade) {
+    return static_cast<float>(remaining) / static_cast<float>(fade);
+  }
+  return 1.0f;
+}
+
 }  // namespace
 
 std::vector<std::int16_t> decodeAdpcm(std::span<const std::uint8_t> data, int bits, int channels,
@@ -813,9 +836,13 @@ void AudioMixer::mix(float* out, std::size_t frames) {
           break;
         }
       }
+      // An MP3 rarely ends on a zero crossing, so starting or cutting a sound
+      // at full gain steps the speaker and pops. Ramp the first and last
+      // kDeclickFrames instead; the ramp also rides each loop seam.
+      const float gain = declickGain(channel.position - channel.begin, channel.end - channel.begin);
       const std::size_t index = channel.position * kChannels;
-      out[frame * kChannels] += samples[index] * left_gain;
-      out[frame * kChannels + 1] += samples[index + 1] * right_gain;
+      out[frame * kChannels] += samples[index] * left_gain * gain;
+      out[frame * kChannels + 1] += samples[index + 1] * right_gain * gain;
       ++channel.position;
     }
 

@@ -1630,6 +1630,9 @@ void Runtime::unloadMovie(DisplayObject& clip) {
     target->unloadTimeline();
     movie_roots_.erase(target);
     clip_bytes_.erase(target);
+    // The container goes back to the movie it was authored in; keeping the
+    // unloaded dictionary here would resolve later character ids against it.
+    clip_movies_.erase(target);
   }
 }
 

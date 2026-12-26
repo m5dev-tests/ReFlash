@@ -212,7 +212,10 @@ bool SdlHost::open(std::string* error) {
     SDL_SetHint(SDL_HINT_VIDEODRIVER, options_.video_driver.c_str());
   }
   // Resizing the window keeps aspect ratio, so smooth scaling beats blocky.
-  SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+  // Nearest-neighbour keeps the logical-size blit pixel exact. The WebAssembly
+  // canvas backs a device-pixel-ratio integer multiple of the stage, and linear
+  // filtering over that upscale softens one-pixel strokes and glyph edges.
+  SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
   // Deliver the click that focuses the window too; without a window manager the
   // first click on an unfocused window is otherwise swallowed by SDL.
   SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
