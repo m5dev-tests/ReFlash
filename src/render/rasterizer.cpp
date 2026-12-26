@@ -1,14 +1,13 @@
 #include "render/rasterizer.h"
 
 #include <algorithm>
+#include <optional>
 #include <cmath>
 #include <utility>
 
 namespace reflash {
 namespace {
 
-/// Flatness tolerance for curve subdivision, in twips (0.1 px at 1:1).
-constexpr float kFlatnessTwips = 2.0f;
 constexpr int kMaxCurveDepth = 10;
 constexpr float kTwipsPerPixel = 20.0f;
 
@@ -51,210 +50,339 @@ void flattenQuadratic(std::vector<Vec2>& out, Vec2 p0, Vec2 p1, Vec2 p2, float t
   flattenQuadratic(out, mid, p12, p2, tolerance, depth + 1);
 }
 
-/// Walks shape records and appends edges to per-style contours.
+// ---------------------------------------------------------------------------
+// Shape record conversion.
+//
+// Ported from Ruffle's `ShapeConverter` (render/src/shape_utils.rs, MIT OR
+// Apache-2.0) - https://github.com/ruffle-rs/ruffle - adapted to this
+// software rasterizer, which flattens curves itself instead of handing them to
+// lyon. The rules that matter for real artwork:
+//
+//  * Flash fill paths are dual sided. fillStyle1 runs in the recorded direction
+//    (the positive side); fillStyle0 describes the *same* outline in the
+//    opposite direction, so its points are reversed when flushed. Sharing one
+//    direction for both (the previous behaviour here) inverts the winding of
+//    holes and of two-sided fills, which punches holes through calligraphy and
+//    erases thin strokes.
+//  * Edges arrive as an "edge soup": a run of one style can be interrupted by a
+//    style change and resumed later, so segments are stitched by matching
+//    endpoints instead of being closed eagerly at every interruption.
+//  * A new (or redefined) style list starts a new drawing layer: everything is
+//    flushed before the new styles take effect.
+//  * Winding defaults to even-odd; only DefineShape4 shapes that set
+//    UsesFillWindingRule fill non-zero.
+// ---------------------------------------------------------------------------
+
+/// One point of a path segment. A control point is always followed by its
+/// anchor, which is how SWF records curves.
+struct EdgePoint {
+  Vec2 position{};
+  bool is_bezier_control{false};
+};
+
+/// A continuous run of edges, directed for fills (winding matters) and
+/// undirected for strokes.
+class PathSegment {
+ public:
+  PathSegment() = default;
+  explicit PathSegment(Vec2 start) : points_{EdgePoint{start, false}} {}
+
+  void reset(Vec2 start) {
+    points_.clear();
+    points_.push_back(EdgePoint{start, false});
+  }
+
+  /// Flash fill paths are dual sided: reversing fillStyle0 links it onto the
+  /// fillStyle1 outline instead of running alongside it.
+  void flip() { std::reverse(points_.begin(), points_.end()); }
+
+  void addPoint(EdgePoint point) { points_.push_back(point); }
+
+  bool empty() const { return points_.size() <= 1; }
+  const std::vector<EdgePoint>& points() const { return points_; }
+
+  std::optional<Vec2> start() const {
+    if (points_.empty()) {
+      return std::nullopt;
+    }
+    return points_.front().position;
+  }
+
+  std::optional<Vec2> end() const {
+    if (points_.empty()) {
+      return std::nullopt;
+    }
+    return points_.back().position;
+  }
+
+  bool closed() const {
+    const auto first = start();
+    const auto last = end();
+    return first.has_value() && last.has_value() && first->x == last->x && first->y == last->y;
+  }
+
+  /// Appends the tail of `other` (everything after its first point).
+  void appendTailOf(const PathSegment& other) {
+    points_.insert(points_.end(), other.points_.begin() + 1, other.points_.end());
+  }
+
+ private:
+  std::vector<EdgePoint> points_;
+};
+
+/// All segments of one fill or stroke style, stitched as they arrive.
+class PendingPath {
+ public:
+  void addSegment(PathSegment segment) {
+    if (segment.empty()) {
+      return;
+    }
+    bool start_open = true;
+    bool end_open = true;
+    std::size_t i = 0;
+    while ((start_open || end_open) && i < segments_.size()) {
+      auto& other = segments_[i];
+      if (start_open && other.end() == segment.start()) {
+        other.appendTailOf(segment);
+        segment = std::move(segments_[i]);
+        segments_[i] = std::move(segments_.back());
+        segments_.pop_back();
+        start_open = false;
+      } else if (end_open && segment.end() == other.start()) {
+        std::swap(other, segment);
+        other.appendTailOf(segment);
+        segment = std::move(segments_[i]);
+        segments_[i] = std::move(segments_.back());
+        segments_.pop_back();
+        end_open = false;
+      } else {
+        ++i;
+      }
+    }
+    segments_.push_back(std::move(segment));
+  }
+
+  void pushPath(PathSegment segment) { segments_.push_back(std::move(segment)); }
+
+  bool empty() const { return segments_.empty(); }
+  std::vector<PathSegment>& segments() { return segments_; }
+  void clear() { segments_.clear(); }
+
+ private:
+  std::vector<PathSegment> segments_;
+};
+
+/// The path being accumulated for one active style.
+class ActivePath {
+ public:
+  void addPoint(EdgePoint point) { segment_.addPoint(point); }
+
+  void flushFill(Vec2 start, std::vector<PendingPath>& pending, bool flip) {
+    if (style_id_ != 0 && !segment_.empty() && style_id_ <= pending.size()) {
+      if (flip) {
+        segment_.flip();
+      }
+      pending[style_id_ - 1].addSegment(segment_);
+    }
+    segment_.reset(start);
+  }
+
+  void flushStroke(Vec2 start, std::vector<PendingPath>& pending) {
+    if (style_id_ != 0 && !segment_.empty() && style_id_ <= pending.size()) {
+      pending[style_id_ - 1].pushPath(segment_);
+    }
+    segment_.reset(start);
+  }
+
+  void setStyle(std::uint16_t style_id) { style_id_ = style_id; }
+  std::uint16_t style() const { return style_id_; }
+
+ private:
+  std::uint16_t style_id_{0};
+  PathSegment segment_{Vec2{}};
+};
+
+/// Converts a stitched segment to a flattened polyline.
+void flattenSegment(const PathSegment& segment, SubPath& out, float tolerance) {
+  const auto& points = segment.points();
+  if (points.empty()) {
+    return;
+  }
+  out.points.push_back(points.front().position);
+  for (std::size_t i = 1; i < points.size(); ++i) {
+    if (!points[i].is_bezier_control) {
+      out.points.push_back(points[i].position);
+      continue;
+    }
+    if (i + 1 >= points.size()) {
+      break;
+    }
+    const Vec2 from = out.points.back();
+    const Vec2 control = points[i].position;
+    const Vec2 anchor = points[i + 1].position;
+    flattenQuadratic(out.points, from, control, anchor, tolerance, 0);
+    ++i;
+  }
+  out.closed = segment.closed();
+}
+
+/// Walks shape records and fills per-style contour sets.
 class Flattener {
  public:
-  explicit Flattener(FlattenedShape& out) : out_(out) {}
+  Flattener(FlattenedShape& out, float tolerance)
+      : out_(out), tolerance_(tolerance) {}
 
   void run(const swf::Shape& shape) {
     fill_styles_ = shape.fill_styles;
     line_styles_ = shape.line_styles;
     out_.bounds = shape.bounds;
+    even_odd_ = !shape.uses_fill_winding_rule;
+    fills_.assign(fill_styles_.size(), PendingPath{});
+    strokes_.assign(line_styles_.size(), PendingPath{});
 
     for (const auto& record : shape.records) {
       std::visit(Overloaded{
                      [this](const swf::StyleChangeRecord& change) { applyStyleChange(change); },
                      [this](const swf::StraightEdgeRecord& edge) {
-                       lineTo(Vec2{current_.x + static_cast<float>(edge.dx),
-                                   current_.y + static_cast<float>(edge.dy)});
+                       cursor_ = Vec2{cursor_.x + static_cast<float>(edge.dx),
+                                      cursor_.y + static_cast<float>(edge.dy)};
+                       visitPoint(false);
                      },
-                     [this](const swf::CurvedEdgeRecord& curve) { applyCurve(curve); },
+                     [this](const swf::CurvedEdgeRecord& curve) {
+                       cursor_ = Vec2{cursor_.x + static_cast<float>(curve.control_dx),
+                                      cursor_.y + static_cast<float>(curve.control_dy)};
+                       visitPoint(true);
+                       cursor_ = Vec2{cursor_.x + static_cast<float>(curve.anchor_dx),
+                                      cursor_.y + static_cast<float>(curve.anchor_dy)};
+                       visitPoint(false);
+                     },
                  },
                  record);
     }
-    closeAll();
+    flushLayer();
   }
 
  private:
   void applyStyleChange(const swf::StyleChangeRecord& change) {
     if (change.has_move_to) {
-      closeAll();
-      current_ = Vec2{static_cast<float>(change.move_x), static_cast<float>(change.move_y)};
-      has_current_ = true;
+      cursor_ = Vec2{static_cast<float>(change.move_x), static_cast<float>(change.move_y)};
+      // The pen was lifted: the running paths end here.
+      flushPaths();
     }
     if (change.new_styles) {
-      closeAll();
+      // A new style list is also a new drawing layer.
+      flushLayer();
       fill_styles_ = change.fill_styles;
       line_styles_ = change.line_styles;
-      ++generation_;
-      fill0_ = 0;
-      fill1_ = 0;
-      line_ = 0;
-    }
-    if (change.has_fill0) {
-      select(fill0_, change.fill0, true);
+      fills_.assign(fill_styles_.size(), PendingPath{});
+      strokes_.assign(line_styles_.size(), PendingPath{});
+      fill0_.setStyle(0);
+      fill1_.setStyle(0);
+      line_.setStyle(0);
     }
     if (change.has_fill1) {
-      select(fill1_, change.fill1, true);
+      fill1_.flushFill(cursor_, fills_, false);
+      fill1_.setStyle(validFillStyle(change.fill1));
+    }
+    if (change.has_fill0) {
+      fill0_.flushFill(cursor_, fills_, true);
+      fill0_.setStyle(validFillStyle(change.fill0));
     }
     if (change.has_line) {
-      select(line_, change.line, false);
+      line_.flushStroke(cursor_, strokes_);
+      line_.setStyle(validLineStyle(change.line));
     }
   }
 
-  void applyCurve(const swf::CurvedEdgeRecord& curve) {
-    const Vec2 p0 = current_;
-    const Vec2 control{p0.x + static_cast<float>(curve.control_dx),
-                       p0.y + static_cast<float>(curve.control_dy)};
-    const Vec2 anchor{control.x + static_cast<float>(curve.anchor_dx),
-                      control.y + static_cast<float>(curve.anchor_dy)};
+  /// Fill id 0 means "no fill"; out-of-range ids are dropped rather than
+  /// indexing past the style table.
+  std::uint16_t validFillStyle(std::uint16_t id) const {
+    return id <= fill_styles_.size() ? id : 0;
+  }
 
-    std::vector<Vec2> points;
-    flattenQuadratic(points, p0, control, anchor, kFlatnessTwips, 0);
-    for (const auto& point : points) {
-      lineTo(point);
+  std::uint16_t validLineStyle(std::uint16_t id) const {
+    return id <= line_styles_.size() ? id : 0;
+  }
+
+  void visitPoint(bool is_bezier_control) {
+    const EdgePoint point{cursor_, is_bezier_control};
+    // fillStyle1 is added first so the dual-sided pair keeps the same order.
+    if (fill1_.style() != 0) {
+      fill1_.addPoint(point);
+    }
+    if (fill0_.style() != 0) {
+      fill0_.addPoint(point);
+    }
+    if (line_.style() != 0) {
+      line_.addPoint(point);
     }
   }
 
-  void select(std::uint16_t& slot, std::uint16_t value, bool fill) {
-    if (slot == value) {
-      return;
-    }
-    closeStyle(slot, fill);
-    slot = value;
+  void flushPaths() {
+    fill1_.flushFill(cursor_, fills_, false);
+    fill0_.flushFill(cursor_, fills_, true);
+    line_.flushStroke(cursor_, strokes_);
   }
 
-  void lineTo(Vec2 to) {
-    if (!has_current_) {
-      current_ = to;
-      has_current_ = true;
-      return;
-    }
-    const Vec2 from = current_;
-    if (const auto* style = activeFill(fill0_)) {
-      appendFill(fill0_, *style, from, to);
-    }
-    if (const auto* style = activeFill(fill1_)) {
-      appendFill(fill1_, *style, from, to);
-    }
-    if (const auto* style = activeLine(line_)) {
-      appendStroke(line_, *style, from, to);
-    }
-    current_ = to;
-  }
-
-  const swf::FillStyle* activeFill(std::uint16_t index) const {
-    if (index == 0 || index > fill_styles_.size()) {
-      return nullptr;
-    }
-    return &fill_styles_[index - 1];
-  }
-
-  const swf::LineStyle* activeLine(std::uint16_t index) const {
-    if (index == 0 || index > line_styles_.size()) {
-      return nullptr;
-    }
-    return &line_styles_[index - 1];
-  }
-
-  std::uint32_t keyFor(std::uint16_t index) const {
-    return (static_cast<std::uint32_t>(generation_) << 16) | index;
-  }
-
-  FillPath& ensureFill(std::uint16_t index, const swf::FillStyle& style) {
-    const auto key = keyFor(index);
-    for (auto& path : out_.fills) {
-      if (path.key == key) {
-        path.style = style;
-        return path;
+  void flushLayer() {
+    flushPaths();
+    for (std::size_t i = 0; i < fills_.size() && i < fill_styles_.size(); ++i) {
+      if (fills_[i].empty()) {
+        continue;
       }
-    }
-    FillPath path;
-    path.key = key;
-    path.style_index = index;
-    path.style = style;
-    out_.fills.push_back(std::move(path));
-    return out_.fills.back();
-  }
-
-  StrokePath& ensureStroke(std::uint16_t index, const swf::LineStyle& style) {
-    const auto key = keyFor(index);
-    for (auto& path : out_.strokes) {
-      if (path.key == key) {
-        path.style = style;
-        return path;
-      }
-    }
-    StrokePath path;
-    path.key = key;
-    path.style_index = index;
-    path.style = style;
-    out_.strokes.push_back(std::move(path));
-    return out_.strokes.back();
-  }
-
-  void appendFill(std::uint16_t index, const swf::FillStyle& style, Vec2 from, Vec2 to) {
-    auto& path = ensureFill(index, style);
-    if (path.subpaths.empty() || path.subpaths.back().closed) {
-      path.subpaths.push_back(SubPath{});
-      path.subpaths.back().points.push_back(from);
-    }
-    path.subpaths.back().points.push_back(to);
-  }
-
-  void appendStroke(std::uint16_t index, const swf::LineStyle& style, Vec2 from, Vec2 to) {
-    auto& path = ensureStroke(index, style);
-    if (path.subpaths.empty() || path.subpaths.back().closed) {
-      path.subpaths.push_back(SubPath{});
-      path.subpaths.back().points.push_back(from);
-    }
-    path.subpaths.back().points.push_back(to);
-  }
-
-  void closeStyle(std::uint16_t index, bool fill) {
-    if (index == 0) {
-      return;
-    }
-    const auto key = keyFor(index);
-    if (fill) {
-      for (auto& path : out_.fills) {
-        if (path.key == key) {
-          closeLast(path.subpaths);
+      FillPath path;
+      path.key = (static_cast<std::uint32_t>(layer_) << 16) | static_cast<std::uint16_t>(i + 1);
+      path.style_index = static_cast<std::uint16_t>(i + 1);
+      path.style = fill_styles_[i];
+      path.even_odd = even_odd_;
+      for (const auto& segment : fills_[i].segments()) {
+        SubPath subpath;
+        flattenSegment(segment, subpath, tolerance_);
+        if (subpath.points.size() >= 2) {
+          path.subpaths.push_back(std::move(subpath));
         }
       }
-    } else {
-      for (auto& path : out_.strokes) {
-        if (path.key == key) {
-          closeLast(path.subpaths);
-        }
+      fills_[i].clear();
+      if (!path.subpaths.empty()) {
+        out_.fills.push_back(std::move(path));
       }
     }
-  }
-
-  static void closeLast(std::vector<SubPath>& subpaths) {
-    if (!subpaths.empty() && subpaths.back().points.size() >= 2) {
-      subpaths.back().closed = true;
+    // Strokes paint on top of every fill of the same layer.
+    for (std::size_t i = 0; i < strokes_.size() && i < line_styles_.size(); ++i) {
+      if (strokes_[i].empty()) {
+        continue;
+      }
+      StrokePath path;
+      path.key = (static_cast<std::uint32_t>(layer_) << 16) | static_cast<std::uint16_t>(i + 1);
+      path.style_index = static_cast<std::uint16_t>(i + 1);
+      path.style = line_styles_[i];
+      for (const auto& segment : strokes_[i].segments()) {
+        SubPath subpath;
+        flattenSegment(segment, subpath, tolerance_);
+        if (subpath.points.size() >= 2) {
+          path.subpaths.push_back(std::move(subpath));
+        }
+      }
+      strokes_[i].clear();
+      if (!path.subpaths.empty()) {
+        out_.strokes.push_back(std::move(path));
+      }
     }
-  }
-
-  void closeAll() {
-    for (auto& path : out_.fills) {
-      closeLast(path.subpaths);
-    }
-    for (auto& path : out_.strokes) {
-      closeLast(path.subpaths);
-    }
+    ++layer_;
   }
 
   FlattenedShape& out_;
+  float tolerance_{kDefaultFlatnessTwips};
   std::vector<swf::FillStyle> fill_styles_;
   std::vector<swf::LineStyle> line_styles_;
-  std::uint16_t fill0_{0};
-  std::uint16_t fill1_{0};
-  std::uint16_t line_{0};
-  Vec2 current_{};
-  bool has_current_{false};
-  unsigned generation_{0};
+  std::vector<PendingPath> fills_;
+  std::vector<PendingPath> strokes_;
+  ActivePath fill0_;
+  ActivePath fill1_;
+  ActivePath line_;
+  Vec2 cursor_{};
+  bool even_odd_{true};
+  unsigned layer_{0};
 };
 
 Mat2D toMat2D(const swf::Matrix& matrix) {
@@ -604,17 +732,24 @@ class Rasterizer {
       for (unsigned sample = 0; sample < samples; ++sample) {
         const float sy = static_cast<float>(y) + (static_cast<float>(sample) + 0.5f) / samples;
         collectCrossings(edges, sy, crossings);
-        // Non-zero winding: overlaps inside a glyph stay filled instead of
-        // punching even-odd holes through the strokes.
-        int winding = 0;
-        float span_start = 0.0f;
-        for (const Crossing& crossing : crossings) {
-          const int previous = winding;
-          winding += crossing.dir;
-          if (previous == 0 && winding != 0) {
-            span_start = crossing.x;
-          } else if (previous != 0 && winding == 0) {
-            addSpan(coverage_, span_start, crossing.x, weight);
+        if (path.even_odd) {
+          // Flash fills DefineShape..DefineShape3 shapes even-odd: a hole is the
+          // same outline wound any way, so every second crossing closes a span.
+          for (std::size_t i = 0; i + 1 < crossings.size(); i += 2) {
+            addSpan(coverage_, crossings[i].x, crossings[i + 1].x, weight);
+          }
+        } else {
+          // DefineShape4 with UsesFillWindingRule: overlaps stay filled.
+          int winding = 0;
+          float span_start = 0.0f;
+          for (const Crossing& crossing : crossings) {
+            const int previous = winding;
+            winding += crossing.dir;
+            if (previous == 0 && winding != 0) {
+              span_start = crossing.x;
+            } else if (previous != 0 && winding == 0) {
+              addSpan(coverage_, span_start, crossing.x, weight);
+            }
           }
         }
       }
@@ -769,9 +904,9 @@ std::size_t FlattenedShape::pointCount() const noexcept {
   return count;
 }
 
-FlattenedShape flattenShape(const swf::Shape& shape) {
+FlattenedShape flattenShape(const swf::Shape& shape, float tolerance_twips) {
   FlattenedShape out;
-  Flattener flattener{out};
+  Flattener flattener{out, std::max(0.05f, tolerance_twips)};
   flattener.run(shape);
   return out;
 }
@@ -799,7 +934,10 @@ std::optional<RasterResult> rasterizeShape(const swf::Shape& shape, const Raster
   to_pixels.ty = -static_cast<float>(bounds.ymin) * pixels_per_twip;
 
   Surface surface{width, height, options.background};
-  const FlattenedShape flattened = flattenShape(shape);
+  // Flatness follows the render scale the way lyon's 0.1 px tolerance does in
+  // Ruffle, so a zoomed-in shape keeps its curves smooth.
+  const float flatten_tolerance = std::clamp(0.1f / pixels_per_twip, 0.25f, 20.0f);
+  const FlattenedShape flattened = flattenShape(shape, flatten_tolerance);
 
   Rasterizer rasterizer{surface, to_pixels, pixels_per_twip, options};
   if (options.draw_fills) {

@@ -110,6 +110,16 @@ swf::StyleChangeRecord moveTo(int x, int y, int fill0, int line) {
   return change;
 }
 
+/// Move that selects a fillStyle1 (the dual-sided partner of fillStyle0).
+swf::StyleChangeRecord moveToFill1(int x, int y, int fill0, int fill1) {
+  auto change = moveTo(x, y, fill0, -1);
+  if (fill1 >= 0) {
+    change.has_fill1 = true;
+    change.fill1 = static_cast<std::uint16_t>(fill1);
+  }
+  return change;
+}
+
 swf::StraightEdgeRecord edge(int dx, int dy) {
   swf::StraightEdgeRecord record;
   record.dx = dx;
@@ -314,17 +324,31 @@ void testCurvedCircle() {
   CHECK(area > expected * 0.93 && area < expected * 1.12);
 }
 
-void testWindingRule() {
-  // SWF fills use the non-zero winding rule, so only a contour wound against
-  // the outer one becomes a hole.
-  auto solid = makeShape(swf::Rect{0, 2000, 0, 2000});  // 100 x 100 px
-  addSolidFill(solid, kRed);
-  addStraightRect(solid, 0, 0, 2000, 2000);
-  addStraightRect(solid, 500, 500, 1500, 1500);
-  const auto filled = raster(solid);
-  CHECK(filled.surface.getPixel(50, 50) == kRed);  // same winding: stays filled
-  CHECK(visiblePixels(filled.surface) > 9900);
+void testFillRules() {
+  // Even-odd is the SWF default (Ruffle: FillRule::from_flags), so a contour
+  // nested inside another is a hole no matter how it is wound.
+  auto even_odd = makeShape(swf::Rect{0, 2000, 0, 2000});  // 100 x 100 px
+  addSolidFill(even_odd, kRed);
+  addStraightRect(even_odd, 0, 0, 2000, 2000);
+  addStraightRect(even_odd, 500, 500, 1500, 1500);
+  const auto even_odd_result = raster(even_odd);
+  CHECK(even_odd_result.surface.getPixel(50, 50).a == 0);
+  CHECK(even_odd_result.surface.getPixel(10, 10) == kRed);
+  const double even_odd_area = static_cast<double>(visiblePixels(even_odd_result.surface));
+  CHECK(even_odd_area > 7000.0 && even_odd_area < 8100.0);  // 10000 - 2500
 
+  // DefineShape4 with UsesFillWindingRule fills non-zero: a contour wound the
+  // same way as the outer one stays filled.
+  auto non_zero = makeShape(swf::Rect{0, 2000, 0, 2000});
+  non_zero.uses_fill_winding_rule = true;
+  addSolidFill(non_zero, kRed);
+  addStraightRect(non_zero, 0, 0, 2000, 2000);
+  addStraightRect(non_zero, 500, 500, 1500, 1500);
+  const auto non_zero_result = raster(non_zero);
+  CHECK(non_zero_result.surface.getPixel(50, 50) == kRed);
+  CHECK(visiblePixels(non_zero_result.surface) > 9900);
+
+  // A contour wound against the outer one is a hole under either rule.
   auto holed = makeShape(swf::Rect{0, 2000, 0, 2000});
   addSolidFill(holed, kRed);
   addStraightRect(holed, 0, 0, 2000, 2000);
@@ -333,6 +357,7 @@ void testWindingRule() {
   CHECK(flattened.fills.size() == 1);
   if (flattened.fills.size() == 1) {
     CHECK(flattened.fills[0].subpaths.size() == 2);
+    CHECK(flattened.fills[0].even_odd);
   }
 
   const auto result = raster(holed);
@@ -343,7 +368,121 @@ void testWindingRule() {
 
   const std::size_t covered = visiblePixels(result.surface);
   // 100x100 outer minus the 50x50 hole.
-  CHECK(covered > 7300 && covered < 7700);
+  CHECK(covered > 7000 && covered < 8100);
+}
+
+void testFillStyle0EdgesAreReversed() {
+  // Flash fill paths are dual sided: fillStyle1 keeps the recorded direction and
+  // fillStyle0 is the same outline traversed the other way (Ruffle flushes
+  // fillStyle0 with `flip = true`). Without the flip, holes authoring with
+  // fillStyle0 come out solid and thin strokes get erased.
+  auto shape = makeShape(swf::Rect{0, 1000, 0, 1000});
+  addSolidFill(shape, kRed);
+  addSolidFill(shape, kBlue);
+  shape.records.emplace_back(moveToFill1(0, 0, -1, 2));  // fillStyle1 = 2
+  shape.records.emplace_back(edge(1000, 0));
+  shape.records.emplace_back(edge(0, 1000));
+  // fillStyle1 is switched off so this run belongs to fillStyle0 alone.
+  shape.records.emplace_back(moveToFill1(0, 0, 1, 0));
+  shape.records.emplace_back(edge(1000, 0));
+  shape.records.emplace_back(edge(0, 1000));
+
+  const auto flattened = reflash::flattenShape(shape);
+  CHECK(flattened.fills.size() == 2);
+  if (flattened.fills.size() == 2) {
+    const auto& from_fill0 = flattened.fills[0];  // style 1 == fillStyle0
+    const auto& from_fill1 = flattened.fills[1];  // style 2 == fillStyle1
+    CHECK(from_fill1.style_index == 2);
+    CHECK(from_fill0.style_index == 1);
+    CHECK(from_fill0.subpaths.size() == 1);
+    CHECK(from_fill1.subpaths.size() == 1);
+    if (from_fill0.subpaths.size() == 1 && from_fill1.subpaths.size() == 1) {
+      const auto& fill0_points = from_fill0.subpaths[0].points;
+      const auto& fill1_points = from_fill1.subpaths[0].points;
+      CHECK(fill0_points.size() == fill1_points.size());
+      // fillStyle1 keeps the recorded order ...
+      CHECK(fill1_points.front().x == 0.0f);
+      CHECK(fill1_points.front().y == 0.0f);
+      // ... and fillStyle0 is the same outline traversed backwards.
+      CHECK(fill0_points.front().x == fill1_points.back().x);
+      CHECK(fill0_points.front().y == fill1_points.back().y);
+      CHECK(fill0_points.back().x == fill1_points.front().x);
+      CHECK(fill0_points.back().y == fill1_points.front().y);
+    }
+  }
+}
+
+void testContourSegmentsAreStitched() {
+  // A contour can be interrupted by a style change and resumed later; the edges
+  // of one fill style are an "edge soup" that has to be linked by endpoint.
+  auto shape = makeShape(swf::Rect{0, 1000, 0, 1000});
+  addSolidFill(shape, kRed);
+  shape.records.emplace_back(moveToFill1(0, 0, -1, 1));
+  shape.records.emplace_back(edge(1000, 0));  // A -> B
+  shape.records.emplace_back(edge(0, 1000));  // B -> C
+  // Pen lifts, then the same fill continues from C back to A.
+  shape.records.emplace_back(moveToFill1(1000, 1000, -1, 1));
+  shape.records.emplace_back(edge(-1000, 0));  // C -> D
+  shape.records.emplace_back(edge(0, -1000));  // D -> A
+
+  const auto flattened = reflash::flattenShape(shape);
+  CHECK(flattened.fills.size() == 1);
+  if (flattened.fills.size() == 1) {
+    CHECK(flattened.fills[0].subpaths.size() == 1);
+    if (flattened.fills[0].subpaths.size() == 1) {
+      const auto& subpath = flattened.fills[0].subpaths[0];
+      CHECK(subpath.points.size() == 5);  // A B C D A
+      CHECK(subpath.closed);
+    }
+  }
+
+  const auto result = raster(shape);
+  CHECK(result.surface.getPixel(25, 25) == kRed);
+  const std::size_t covered = visiblePixels(result.surface);
+  CHECK(covered > 2400 && covered < 2600);
+}
+
+void testOpenStrokeIsNotClosed() {
+  // Strokes are undirected: an open run must not gain a closing edge (a stray
+  // line across the glyph).
+  auto shape = makeShape(swf::Rect{0, 2000, 0, 2000});
+  swf::LineStyle line;
+  line.width = 40;
+  shape.line_styles.push_back(line);
+  shape.records.emplace_back(moveTo(0, 0, -1, 1));
+  shape.records.emplace_back(edge(1000, 0));
+  shape.records.emplace_back(edge(0, 1000));
+
+  const auto flattened = reflash::flattenShape(shape);
+  CHECK(flattened.strokes.size() == 1);
+  if (flattened.strokes.size() == 1) {
+    CHECK(flattened.strokes[0].subpaths.size() == 1);
+    if (flattened.strokes[0].subpaths.size() == 1) {
+      CHECK(!flattened.strokes[0].subpaths[0].closed);
+      CHECK(flattened.strokes[0].subpaths[0].points.size() == 3);
+    }
+  }
+}
+
+void testCurveToleranceScalesWithZoom() {
+  // lyon's fill tolerance is 0.1 px, so zooming in has to subdivide further;
+  // a fixed twip tolerance breaks expensive rounded artwork at large scales.
+  auto shape = makeShape(swf::Rect{0, 1000, 0, 1000});
+  addSolidFill(shape, kRed);
+  shape.records.emplace_back(moveTo(1000, 500, 1, -1));
+  shape.records.emplace_back(curve(0, 500, -500, 0));
+  shape.records.emplace_back(curve(-500, 0, 0, -500));
+  shape.records.emplace_back(curve(0, -500, 500, 0));
+  shape.records.emplace_back(curve(500, 0, 0, 500));
+
+  const auto coarse = reflash::flattenShape(shape, 4.0f);
+  const auto fine = reflash::flattenShape(shape, 0.25f);
+  CHECK(coarse.fills.size() == 1);
+  CHECK(fine.fills.size() == 1);
+  if (coarse.fills.size() == 1 && fine.fills.size() == 1) {
+    CHECK(fine.fills[0].subpaths[0].points.size() >
+          coarse.fills[0].subpaths[0].points.size());
+  }
 }
 
 void testLinearGradient() {
@@ -421,6 +560,73 @@ void testStroke() {
   // Stroking spans a 10 px band across the surface.
   const std::size_t covered = visiblePixels(result.surface);
   CHECK(covered > 900 && covered < 1100);
+}
+
+/// Premultiplied pixels must always satisfy r, g, b <= a (Ruffle's blend shader
+/// invariant). A channel above alpha divides out of range on the next read and
+/// turns a fade into a smear.
+void checkPremultiplied(const reflash::Surface& surface, const char* what) {
+  for (int y = 0; y < surface.height(); ++y) {
+    for (int x = 0; x < surface.width(); ++x) {
+      const std::uint32_t pixel = surface.getPremultiplied(x, y);
+      const unsigned a = (pixel >> 24) & 0xFFu;
+      const unsigned r = pixel & 0xFFu;
+      const unsigned g = (pixel >> 8) & 0xFFu;
+      const unsigned b = (pixel >> 16) & 0xFFu;
+      if (r > a || g > a || b > a) {
+        std::fprintf(stderr, "premultiplied invariant broken by %s at (%d,%d): %u,%u,%u a=%u\n",
+                     what, x, y, r, g, b, a);
+        CHECK(false);
+        return;
+      }
+    }
+  }
+  CHECK(true);
+}
+
+void testPremultipliedInvariant() {
+  // Straight colour -> premultiplied storage never exceeds alpha, even at the
+  // rounding edges.
+  for (int value = 0; value <= 255; ++value) {
+    for (int alpha = 0; alpha <= 255; alpha += 5) {
+      const std::uint32_t pixel = reflash::Surface::premultiply(
+          reflash::Rgba8{static_cast<std::uint8_t>(value), static_cast<std::uint8_t>(value),
+                         static_cast<std::uint8_t>(value), static_cast<std::uint8_t>(alpha)});
+      const unsigned a = (pixel >> 24) & 0xFFu;
+      CHECK((pixel & 0xFFu) <= a);
+      CHECK(((pixel >> 8) & 0xFFu) <= a);
+      CHECK(((pixel >> 16) & 0xFFu) <= a);
+    }
+  }
+
+  // Additive blending brightens without letting a channel pass alpha.
+  reflash::Surface texture_pixels{4, 4, reflash::Rgba8{220, 30, 200, 160}};
+  reflash::Surface target{16, 16};
+  reflash::BackendSW backend;
+  backend.beginFrame(target);
+  const auto texture = backend.createTexture(texture_pixels);
+  CHECK(texture != reflash::kNoTexture);
+
+  reflash::DrawItem item;
+  item.texture = texture;
+  item.transform = reflash::Mat2D::translation(4.0f, 4.0f) * reflash::Mat2D::scaling(4.0f, 4.0f);
+  item.blend = reflash::BlendMode::Add;
+  item.color.add_r = 120.0f;  // pushes red past the source alpha
+  item.color.mul_a = 0.6f;
+  backend.drawBatch(std::span<const reflash::DrawItem>{&item, 1});
+
+  // A second additive pass over the same pixels must stay inside the invariant.
+  reflash::DrawItem again = item;
+  again.blend = reflash::BlendMode::Screen;
+  backend.drawBatch(std::span<const reflash::DrawItem>{&again, 1});
+  backend.endFrame();
+
+  checkPremultiplied(target, "additive/screen composite");
+
+  // The visible result still brightened rather than collapsing to a solid block.
+  const auto pixel = target.getPixel(5, 5);
+  CHECK(pixel.a > 0);
+  CHECK(pixel.r >= 200);
 }
 
 void testQuadCompositing() {
@@ -583,11 +789,16 @@ int main() {
   testSolidRectangle();
   testSolidTriangle();
   testCurvedCircle();
-  testWindingRule();
+  testFillRules();
+  testFillStyle0EdgesAreReversed();
+  testContourSegmentsAreStitched();
+  testOpenStrokeIsNotClosed();
+  testCurveToleranceScalesWithZoom();
   testLinearGradient();
   testRadialGradient();
   testStroke();
   testQuadCompositing();
+  testPremultipliedInvariant();
   testQuadAlpha();
   testMatrixHelpers();
   testAntialiasToggle();

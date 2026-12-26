@@ -32,11 +32,22 @@ std::uint8_t toByte(float value) {
   return static_cast<std::uint8_t>(scaled);
 }
 
+/// Packs a premultiplied colour, enforcing the premultiplied invariant
+/// `r, g, b <= a` the way Ruffle's blend shader does
+/// (render/src/shader/blend.wgsl, MIT OR Apache-2.0). Additive and custom
+/// blends can hand back channels above alpha; storing those makes the next
+/// `Surface::unpremultiply` divide out of range and smears the sprite during
+/// fades instead of merely brightening it.
 std::uint32_t encode(const Premul& color) {
-  return static_cast<std::uint32_t>(toByte(color.r)) |
-         (static_cast<std::uint32_t>(toByte(color.g)) << 8) |
-         (static_cast<std::uint32_t>(toByte(color.b)) << 16) |
-         (static_cast<std::uint32_t>(toByte(color.a)) << 24);
+  const std::uint8_t alpha = toByte(color.a);
+  const auto channel = [alpha](float value) {
+    const std::uint8_t byte = toByte(value);
+    return byte < alpha ? byte : alpha;
+  };
+  return static_cast<std::uint32_t>(channel(color.r)) |
+         (static_cast<std::uint32_t>(channel(color.g)) << 8) |
+         (static_cast<std::uint32_t>(channel(color.b)) << 16) |
+         (static_cast<std::uint32_t>(alpha) << 24);
 }
 
 /// Separable blend function on straight (unpremultiplied) channels.
@@ -164,6 +175,10 @@ const Surface* BackendSW::texture(TextureHandle handle) const noexcept {
 }
 
 Rgba8 BackendSW::sample(const Surface& texture, float u, float v) const {
+  // UVs can leave the quad through rounding; clamping keeps the bilinear
+  // neighbourhood inside the texture instead of stretching an edge row.
+  u = std::clamp(u, 0.0f, 1.0f);
+  v = std::clamp(v, 0.0f, 1.0f);
   const float fx = u * static_cast<float>(texture.width()) - 0.5f;
   const float fy = v * static_cast<float>(texture.height()) - 0.5f;
 

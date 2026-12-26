@@ -806,9 +806,21 @@ void AudioMixer::mix(float* out, std::size_t frames) {
 
   std::lock_guard<std::mutex> lock{mutex_};
   // Stream audio first: it is frame-synced, so it never loops or stops.
-  for (std::size_t i = 0; i < frames * kChannels && !stream_queue_.empty(); ++i) {
-    out[i] += stream_queue_.front();
-    stream_queue_.pop_front();
+  // Streamed audio waits for the pre-roll cushion before it starts, and once it
+  // has started it keeps draining even if the queue dips: stopping again would
+  // add a second gap on top of the first.
+  if (!stream_started_ && stream_queue_.size() >= kStreamPreRollFrames * kChannels) {
+    stream_started_ = true;
+  }
+  if (stream_started_) {
+    for (std::size_t i = 0; i < frames * kChannels && !stream_queue_.empty(); ++i) {
+      out[i] += stream_queue_.front();
+      stream_queue_.pop_front();
+    }
+    if (stream_queue_.empty()) {
+      ++stream_underruns_;
+      stream_started_ = false;
+    }
   }
 
   for (auto it = channels_.begin(); it != channels_.end();) {
@@ -873,6 +885,12 @@ void AudioMixer::queueStream(SoundPtr sound) {
 void AudioMixer::clearStream() {
   std::lock_guard<std::mutex> lock{mutex_};
   stream_queue_.clear();
+  stream_started_ = false;
+}
+
+std::size_t AudioMixer::streamUnderruns() const {
+  std::lock_guard<std::mutex> lock{mutex_};
+  return stream_underruns_;
 }
 
 std::size_t AudioMixer::streamFramesQueued() const {

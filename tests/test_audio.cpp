@@ -363,14 +363,16 @@ void testMixerRange() {
 
 void testMixerStream() {
   audio::AudioMixer mixer;
+  // Playback only starts once the pre-roll cushion is queued, so this block has
+  // to be at least that long (see testStreamPreRollCushion).
+  const std::size_t frames = audio::AudioMixer::kStreamPreRollFrames;
   auto block = std::make_shared<audio::Sound>();
-  block->samples.assign(64 * audio::kChannels, 0.25f);
+  block->samples.assign(frames * audio::kChannels, 0.25f);
   mixer.queueStream(block);
-  CHECK(mixer.streamFramesQueued() == 64);
+  CHECK(mixer.streamFramesQueued() == frames);
   CHECK(mixPeak(mixer, 32) > 0.2f);
-  CHECK(mixPeak(mixer, 32) > 0.2f);  // the second half of the queued block
-  CHECK(mixPeak(mixer, 32) == 0.0f);
-  CHECK(mixer.streamFramesQueued() == 0);
+  CHECK(mixPeak(mixer, 32) > 0.2f);  // the next slice of the queued block
+  CHECK(mixer.streamFramesQueued() == frames - 64);
 }
 
 // --- WAV output ------------------------------------------------------------
@@ -559,8 +561,23 @@ void testStreamBlockTag() {
   }
   CHECK(fixture.movie->stream_head.has_value());
   CHECK(!fixture.movie->frames.empty() && fixture.movie->frames[0].stream_block.has_value());
-  CHECK(fixture.mixer.streamFramesQueued() > 0);
-  CHECK(mixPeak(fixture.mixer, 64) > 0.1f);
+  const std::size_t queued = fixture.mixer.streamFramesQueued();
+  CHECK(queued > 0);
+
+  // The block is shorter than the pre-roll cushion, so playback is still held.
+  CHECK(mixPeak(fixture.mixer, 64) == 0.0f);
+  CHECK(fixture.mixer.streamUnderruns() == 0);
+
+  // Once the cushion is reached the decoded PCM plays back.
+  auto filler = std::make_shared<audio::Sound>();
+  filler->samples.assign(audio::AudioMixer::kStreamPreRollFrames * audio::kChannels, 0.0f);
+  fixture.mixer.queueStream(filler);
+  float peak = 0.0f;
+  for (int slice = 0; slice < 4; ++slice) {
+    peak = std::max(peak, mixPeak(fixture.mixer, 64));
+  }
+  CHECK(peak > 0.05f);
+  CHECK(fixture.mixer.streamUnderruns() == 0);
 }
 
 void testAvm1SoundObject() {
@@ -890,6 +907,59 @@ void testStreamDecoderKeepsReservoir() {
 /// A decoder stops wherever the MP3 ends, so an unramped channel starts and
 /// cuts at full gain: that step is the pop the browser reports at sound end
 /// and on every loop seam. The mixer ramps both ends over a few milliseconds.
+/// Streamed audio must not start before the pre-roll cushion is queued, and a
+/// queue that runs dry must be counted instead of silently clicking.
+void testStreamPreRollCushion() {
+  auto makeStream = [](std::size_t frames) {
+    auto sound = std::make_shared<audio::Sound>();
+    sound->samples.assign(frames * audio::kChannels, 0.5f);
+    return sound;
+  };
+  const auto peak = [](const std::vector<float>& samples) {
+    float value = 0.0f;
+    for (const float sample : samples) {
+      value = std::max(value, std::abs(sample));
+    }
+    return value;
+  };
+  const auto clear = [](std::vector<float>& samples) {
+    std::fill(samples.begin(), samples.end(), 0.0f);
+  };
+
+  audio::AudioMixer mixer;
+  const std::size_t cushion = audio::AudioMixer::kStreamPreRollFrames;
+  constexpr std::size_t kBlock = 1024;
+  std::vector<float> out(kBlock * audio::kChannels, 0.0f);
+
+  // Just under the cushion: the mixer stays silent instead of starting and
+  // immediately starving.
+  mixer.queueStream(makeStream(cushion - kBlock));
+  mixer.mix(out.data(), kBlock);
+  CHECK(mixer.streamUnderruns() == 0);
+  CHECK(peak(out) == 0.0f);
+
+  // Crossing the cushion starts playback with the queued audio intact.
+  mixer.queueStream(makeStream(kBlock));
+  clear(out);
+  mixer.mix(out.data(), kBlock);
+  CHECK(mixer.streamUnderruns() == 0);
+  CHECK(std::abs(peak(out) - 0.5f) < 0.02f);
+
+  // Draining the queue reports exactly one underrun, not one per buffer.
+  clear(out);
+  mixer.mix(out.data(), kBlock);  // 1023 frames still queued
+  CHECK(mixer.streamUnderruns() == 0);
+  mixer.mix(out.data(), kBlock);
+  mixer.mix(out.data(), kBlock);
+  CHECK(mixer.streamUnderruns() == 1);
+
+  // A refilled queue pre-rolls again instead of resuming mid-buffer.
+  mixer.queueStream(makeStream(cushion));
+  clear(out);
+  mixer.mix(out.data(), kBlock);
+  CHECK(std::abs(peak(out) - 0.5f) < 0.02f);
+}
+
 void testMixerDeclicksChannelEnds() {
   audio::AudioMixer mixer;
   auto sound = std::make_shared<audio::Sound>();
@@ -957,6 +1027,7 @@ int main() {
   testLimitPeakSoftLimitsOvershoot();
   testMixerBasics();
   testMixerDeclicksChannelEnds();
+  testStreamPreRollCushion();
   testMixerDeclickKeepsShortSoundsAudible();
   testMixerLooping();
   testMixerRange();

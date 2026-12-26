@@ -143,6 +143,16 @@ class AudioMixer {
   void clearStream();
   std::size_t streamFramesQueued() const;
 
+  /// Frames of streamed audio that must be buffered before the mixer starts
+  /// playing it. Emscripten's audio callback only has one ScriptProcessorNode
+  /// buffer (1024 frames) of slack, so a single slow movie frame starves the
+  /// queue and the gap is audible as a click (Arabic: تقطيع). Holding ~93 ms
+  /// absorbs that jitter.
+  static constexpr std::size_t kStreamPreRollFrames = 4096;
+
+  /// Times the stream queue ran dry after playback had started.
+  std::size_t streamUnderruns() const;
+
   /// Channels that reached their end since the previous call.
   std::vector<std::uint64_t> takeFinished();
   /// Channels that were explicitly stopped since the previous call.
@@ -169,6 +179,8 @@ class AudioMixer {
   std::unordered_map<const void*, SoundPtr> cache_;
   std::vector<Channel> channels_;
   std::deque<float> stream_queue_;
+  bool stream_started_{false};
+  std::size_t stream_underruns_{0};
   std::uint64_t next_channel_id_{1};
   std::vector<std::uint64_t> finished_;
   std::vector<std::uint64_t> stopped_;

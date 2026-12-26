@@ -42,7 +42,8 @@ class ShapeParser {
       }
       stage_ = "shape flags";
       // Reserved UB[5], UsesFillWindingRule, UsesNonScalingStrokes, UsesScalingStrokes.
-      (void)ub(8);
+      const auto flags = ub(8);
+      shape.uses_fill_winding_rule = (flags & 0x04) != 0;
     }
 
     if (!failed_) {

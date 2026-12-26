@@ -477,6 +477,8 @@ std::printf("root=%p frames=%u\n", static_cast<const void*>(&stage.root()),
     } else if (command == "tree") {
       dump(stage.root(), 0);
     } else if (command == "diag") {
+      std::printf("stream queued=%zu frames underruns=%zu\n", mixer.streamFramesQueued(),
+                  mixer.streamUnderruns());
       const auto& chars = movie->characters;
       std::printf("skipped=%zu\n", movie->skipped_characters.size());
       for (const auto& skipped : movie->skipped_characters) {

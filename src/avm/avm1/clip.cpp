@@ -2669,10 +2669,14 @@ void Runtime::pumpStreamAudio(MovieClipObject& clip, std::uint16_t frame_number)
     stream_decoder_head_ = &*movie->stream_head;
     next_stream_frame_ = current;
   }
-  // Feed one frame ahead: an encoder's blocks swing around the frame duration
-  // (3456 or 4608 samples where 3675 play), and without the lead the device
-  // runs dry between frames.
-  while (next_stream_frame_ <= current + 1) {
+  // Feed until the mixer holds its pre-roll cushion. An encoder's blocks swing
+  // around the frame duration (3456 or 4608 samples where 3675 play), and the
+  // browser's audio callback only holds one 1024-frame buffer, so decoding a
+  // single frame ahead starves the stream whenever a movie frame runs long.
+  constexpr int kMaxLookaheadFrames = 8;
+  while (next_stream_frame_ <= current + kMaxLookaheadFrames &&
+         (next_stream_frame_ <= current + 1 ||
+          mixer_->streamFramesQueued() < audio::AudioMixer::kStreamPreRollFrames)) {
     const auto ahead = static_cast<std::uint16_t>(next_stream_frame_);
     ++next_stream_frame_;
     const swf::TimelineFrame* frame = clip.frameAt(ahead);

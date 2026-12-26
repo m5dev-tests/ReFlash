@@ -29,6 +29,8 @@ struct FillPath {
   std::uint16_t style_index{0};
   /// Resolved copy of the style, so inline style redefinitions stay correct.
   swf::FillStyle style{};
+  /// Shape winding rule: even-odd unless DefineShape4 asked for non-zero.
+  bool even_odd{true};
   std::vector<SubPath> subpaths;
 };
 
@@ -74,7 +76,12 @@ struct RasterResult {
 /// edge is appended to each selected style's contour and the contours are later
 /// filled with the even-odd rule, which covers the usual single-fill case and
 /// produces holes where an inner contour shares a style with an outer one.
-FlattenedShape flattenShape(const swf::Shape& shape);
+/// Default curve flatness in twips (0.1 px at 20 twips per pixel, matching
+/// lyon's default fill tolerance that Ruffle tessellates with).
+constexpr float kDefaultFlatnessTwips = 2.0f;
+
+FlattenedShape flattenShape(const swf::Shape& shape,
+                            float tolerance_twips = kDefaultFlatnessTwips);
 
 /// Rasterizes all fills and strokes of `shape` into a surface sized to its
 /// bounds. Returns nullopt for a non-positive scale.

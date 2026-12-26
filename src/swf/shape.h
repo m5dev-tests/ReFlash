@@ -145,6 +145,9 @@ struct Shape {
   Rect bounds{};
   /// DefineShape4 only.
   std::optional<Rect> edge_bounds;
+  /// DefineShape4 UsesFillWindingRule: without it a shape fills even-odd, which
+  /// is what Flash does for DefineShape..DefineShape3.
+  bool uses_fill_winding_rule{false};
   std::vector<FillStyle> fill_styles;
   std::vector<LineStyle> line_styles;
   std::vector<ShapeRecord> records;
